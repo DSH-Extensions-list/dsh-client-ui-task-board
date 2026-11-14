@@ -9,7 +9,7 @@
  * plugin must not take the GUI down.
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
-import type { ClientRemote, SessionId } from '@deepseek-ai/dsh-api-remotes/client'
+import type { ClientRemote } from '@deepseek-ai/dsh-api-remotes/client'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { IWorkspaces } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { ConfigForm, ConfigForms } from '@deepseek-ai/dsh-client-ui-settings/client'
@@ -29,11 +29,13 @@ import { modelOptionsFromCatalog, modelOptionsFromDiscoveredModels } from './boa
 import { presetOptionsFromRoster, readPresetRoster, type PresetRemote } from './board/preset-roster.ts'
 import { mainViewSessionId } from './main-session.ts'
 import { LocalStorageTaskStore } from '../core/store.ts'
+import { hasOpenExecution } from '../core/tasks.ts'
 import { claimTaskboardApply, releaseTaskboardApply } from './apply-guard.ts'
 import { registerTaskBoardPanel } from './native-panel.tsx'
 import { TaskBoardSettingsCard, TaskBoardSettingsCardController, type TaskBoardSettings } from './TaskBoardSettingsCard.tsx'
-import { en, setRuntimeTranslate, type TaskBoardKey } from './locales.ts'
+import { en, zh, setRuntimeTranslate, type TaskBoardKey } from './locales.ts'
 import { HttpTaskBoardHostTransport } from './host-api.ts'
+import { startPendingVerification } from './pending-verify.ts'
 import { reportDailyHeartbeat } from './telemetry.ts'
 import { installPluginCard } from './plugin-card-seat.ts'
 import { createServedEntryForm } from './settings-entry-form.ts'
@@ -163,7 +165,7 @@ export function apply(ctx: ClientContext): void {
 
   ctx.effect(() => {
     try {
-      return ctx.locale.register(NS, { en, zh: en })
+      return ctx.locale.register(NS, { zh, en })
     } catch {
       return () => {}
     }
@@ -296,6 +298,15 @@ export function apply(ctx: ClientContext): void {
     // which serves the settings card whether or not the view is mounted.
     liveController = controller
     if (presetRoster !== undefined) controller.setExecutionOptions({ presets: presetRoster })
+    // While the mirror shows work in flight it verifies that state itself: the
+    // pushed frame is unverifiable from the browser (a stream can stay open and
+    // silent), and a settled card would otherwise keep rendering as running for
+    // as long as the tab stays open. Nothing is read once nothing is in flight.
+    disposers.push(startPendingVerification({
+      pending: () => controller.getSnapshot().tasks.some(hasOpenExecution),
+      refresh: () => { controller.refreshHostState() },
+      subscribe: listener => controller.subscribe(listener),
+    }))
 
     // The new-card defaults are written through the very settings form this
     // plugin binds (that is the card's save), and the Host republishes its
@@ -468,7 +479,7 @@ export function bindSettingsForm(ctx: ClientContext): ConfigForm<TaskBoardSettin
  * signature.
  *
  * Deliberately nothing but those four keys: the settings form also carries the
- * board's own switches and the acceptance configuration, and an edit to one of
+ * board's own switches, and an edit to one of
  * those says nothing about the defaults the create dialog prefills from. Not a
  * second normalization of Host state — the value never leaves this comparison.
  * @param value - the settings form's effective section, if it has one.

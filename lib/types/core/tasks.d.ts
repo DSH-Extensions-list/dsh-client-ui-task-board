@@ -5,9 +5,9 @@
  * unit-testable in isolation.
  */
 import type { FreezeSnapshot } from './freeze-snapshot.ts';
-import type { ExecutionVerification } from './verification.ts';
 import type { TaskHandover, TaskHandoverInput } from './handover.ts';
 import { type TaskBoardExtensionPayload } from './extension.ts';
+import { type TaskAttachment } from './attachment.ts';
 /** Task lifecycle status, one per kanban column. */
 export type TaskStatus = 'backlog' | 'todo' | 'running' | 'done' | 'failed';
 /** Settled outcome of one execution attempt. */
@@ -33,6 +33,19 @@ export interface ExecutionSummary {
  * {@link ExecutionSummary.seq} into the session history.
  */
 export declare const EXECUTION_SUMMARY_LIMIT = 4000;
+/**
+ * Rework input recorded on the execution it opened: the reviewer's instructions
+ * for redoing work in the card's own session.
+ */
+export interface ExecutionRework {
+    /** The rework instructions this run was given, as the reviewer wrote them. */
+    instructions: string;
+}
+/**
+ * Repair a persisted rework block: only a non-blank instruction string
+ * survives, so a hand-edited ledger loses the block instead of the execution.
+ */
+export declare function normalizeExecutionRework(value: unknown): ExecutionRework | undefined;
 /**
  * One real execution attempt: the run's own id, the dsh session that ran it
  * (filled once the session is created), and the settled outcome once the
@@ -72,6 +85,13 @@ export interface ExecutionRecord {
      * `sessionId` and never claims a verdict the Host observed.
      */
     external?: boolean;
+    /**
+     * Rework instructions this execution carries as extra input: a reviewer sent
+     * the previous run back, so the card re-ran in the same session with these
+     * instructions instead of having its frozen content rewritten. Absent on
+     * every ordinary run.
+     */
+    rework?: ExecutionRework;
     /** Freeze instant captured from the card snapshot when the run opened. */
     frozenAt?: number;
     /** Freeze source session captured from the card snapshot when the run opened. */
@@ -100,14 +120,6 @@ export interface ExecutionRecord {
      * informational, and every field above is what the board decides with.
      */
     summary?: ExecutionSummary;
-    /**
-     * Goal acceptance state of this execution (task-board goal verification).
-     * Fixed when the execution starts and never rewritten from later settings:
-     * the contract is frozen here, the attempts accrue here, and the settlement
-     * rule reads the pass record here. Absent on an execution that started
-     * before the feature existed, which keeps it on the historical verdict.
-     */
-    verification?: ExecutionVerification;
 }
 /**
  * Maximum number of execution records retained per task. Older settled runs
@@ -251,7 +263,7 @@ export interface TaskFreeze extends FreezeSnapshot {
     redacted?: boolean;
     /**
      * Session id of the DSH session that authored the frozen snapshot (issue #6
-     * author identity): stamped by the Host ledger from the create/update action's
+     * provenance): stamped by the Host ledger from the create/update action's
      * initiator, or kept from the wire payload when no initiator was asserted.
      */
     frozenBy?: string;
@@ -374,40 +386,13 @@ export interface TaskRecord {
      */
     reuseSession?: boolean;
     /**
-     * Run this task's subtree as an Agent Team instead of one Host-launched
-     * session per participant: the root becomes the Team Lead session and the
-     * Host spawns one teammate for each direct subtask inside it. Absent or false
-     * keeps the plain concurrent cascade. A deployment that does not serve the
-     * Agent Teams service refuses a team run instead of silently falling back,
-     * and a subtask's own permission pin cannot be honored in this mode.
+     * Historical Agent Team opt-in. New runs never write it and the Host never
+     * reads it to decide how to run: a run with unfinished subtasks opens one
+     * session whose own agent dispatches subagents. The field is kept so cards
+     * already on disk keep their record, and so the ledger can still fold a team
+     * run group it opened before this behavior changed.
      */
     teamRun?: boolean;
-    /**
-     * Start every execution of this task with dsh's built-in `/goal` command,
-     * armed with the composed execution prompt as its objective. The session then
-     * keeps working automatic continuation rounds until the agent marks the goal
-     * complete, and this board settles the execution on the goal's own end
-     * instead of at the first turn end. Absent means OFF — the option is
-     * unchecked by default, so only an explicit `true` joins the goal run and
-     * every card that never touched it (including every card written before the
-     * field existed) runs one plain turn. A session whose `/goal` command is
-     * refused still runs the prompt.
-     */
-    goalRun?: boolean;
-    /**
-     * Run this task's goal executions WITHOUT the board's acceptance gate.
-     *
-     * Absent means INHERIT: the execution's applicability is decided by the
-     * board-wide `goalVerification` switch frozen at start, exactly as a card
-     * that never touched this option behaves. Only an explicit `true` opts the
-     * card out, and the execution records `applicability: 'disabled'` so the
-     * report says plainly that nothing certified this run.
-     *
-     * The opt-out is per execution, not per run: flipping it never rewrites the
-     * verdict rule of an execution already open, and a rerun or a scheduled
-     * occurrence reads the card's current value when it freezes its contract.
-     */
-    skipVerification?: boolean;
     /**
      * Frozen context snapshot for a continuation card; absent on plain tasks.
      * Sanitized before it enters the ledger (redaction, slash-command taint,
@@ -453,6 +438,14 @@ export interface TaskRecord {
      * absent means on-board.
      */
     hidden?: boolean;
+    /**
+     * Files and images the card carries (issue #1979). Metadata only: the bytes
+     * live in the official attachment storage, and this record names the stored
+     * object, its size and the digest of the exact bytes the Host verified
+     * there. Additive and absent on every card written before the field
+     * existed, so an old card keeps running exactly as it did.
+     */
+    attachments?: TaskAttachment[];
 }
 /**
  * Statuses a task may be archived from: every status but `running`, whose
@@ -498,18 +491,6 @@ export interface NewTaskInput {
     applyCardDefaults?: boolean;
     /** Reuse the previous execution's session for later runs (issue #1419). */
     reuseSession?: boolean;
-    /** Run the subtree as an Agent Team (Team Lead session plus one teammate per direct subtask). */
-    teamRun?: boolean;
-    /**
-     * Start the execution with dsh's built-in `/goal`. Absent means the default
-     * (one plain turn); only an explicit true joins the goal run.
-     */
-    goalRun?: boolean;
-    /**
-     * Run this task's goal executions without the acceptance gate; absent
-     * inherits the board-wide `goalVerification` switch.
-     */
-    skipVerification?: boolean;
     /**
      * Optional scheduling rule requested at creation time (the new-task
      * dialog): an enable flag, the kind of plan (a recurring 5-field cron
@@ -551,6 +532,12 @@ export interface NewTaskInput {
     status?: TaskStatus;
     /** Create the card off-board (held in the ledger, never rendered). */
     hidden?: boolean;
+    /**
+     * Files and images the new card carries (issue #1979). The metadata is
+     * host-verified against the official attachment storage before it reaches
+     * the ledger, so a create never records a claim the storage cannot prove.
+     */
+    attachments?: TaskAttachment[];
 }
 /** The five kanban columns, in display order. */
 export declare const COLUMNS: readonly {
@@ -626,8 +613,10 @@ export declare function withSchedule(task: TaskRecord, patch: Partial<ScheduleRu
  * running execution record. Returns the new task and the new execution.
  * @param runGroupId - cascade run group, when this run also opened executions
  *   for the task's subtasks (see `core/subtask.ts`).
+ * @param rework - the reviewer's instructions, when this run is a rework of the
+ *   card's previous work; recorded on the execution it opens.
  */
-export declare function startExecution(task: TaskRecord, now: number, executionId: string, initiatedBy?: string, runGroupId?: string): {
+export declare function startExecution(task: TaskRecord, now: number, executionId: string, initiatedBy?: string, runGroupId?: string, rework?: ExecutionRework): {
     task: TaskRecord;
     execution: ExecutionRecord;
 };

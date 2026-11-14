@@ -8,12 +8,11 @@ import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@d
 import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ConfigForm } from '@deepseek-ai/dsh-client-ui-settings/client'
 import { useEffect, useState } from 'react'
-import type { TaskBoardPowerSnapshot, TaskBoardVerificationOptions } from '../protocol.ts'
+import type { TaskBoardModelCatalog, TaskBoardPowerSnapshot } from '../protocol.ts'
 import type { TaskBoardExtensionDispatch } from '../core/extension.ts'
 import type { ExecutionPresetOption } from '../core/controller.ts'
 import { TASK_PERMISSIONS } from '../core/tasks.ts'
-import { resolveContract, type ModelCatalogView, type VerificationSettings } from '../core/verification.ts'
-import { parseModelRoute } from '../core/verification.ts'
+import { parseModelRoute, type ModelCatalogView } from '../core/model-catalog.ts'
 import { CardDefaultPresetField } from './CardDefaultPresetField.tsx'
 import { PluginSettingsCard, BooleanField, ChoiceField, ValueField } from './PluginSettingsCard.tsx'
 import {
@@ -55,6 +54,7 @@ const SUBTASK_DEPTH_CHOICES: readonly string[] = Array.from(
 function sessionPollField(): FieldSpec {
   return {
     field: 'sessionPollSeconds',
+    entry: 'type',
     format: value => typeof value === 'number' && Number.isInteger(value) ? String(value) : '',
     parse: (text) => {
       const trimmed = text.trim()
@@ -77,6 +77,7 @@ function sessionPollField(): FieldSpec {
 function subtaskDepthField(): FieldSpec {
   return {
     field: 'maxSubtaskDepth',
+    entry: 'pick',
     format: value => typeof value === 'number' && Number.isInteger(value) ? String(value) : '',
     parse: (text) => {
       const trimmed = text.trim()
@@ -95,6 +96,7 @@ function subtaskDepthField(): FieldSpec {
 function runLaunchWidthField(): FieldSpec {
   return {
     field: 'runLaunchWidth',
+    entry: 'type',
     format: value => typeof value === 'number' && Number.isInteger(value) ? String(value) : '',
     parse: (text) => {
       const trimmed = text.trim()
@@ -116,6 +118,7 @@ function runLaunchWidthField(): FieldSpec {
 function spendBudgetField(): FieldSpec {
   return {
     field: 'spendBudgetTokens',
+    entry: 'type',
     format: value => typeof value === 'number' && Number.isInteger(value) ? String(value) : '',
     parse: (text) => {
       const trimmed = text.trim()
@@ -127,15 +130,16 @@ function spendBudgetField(): FieldSpec {
 }
 
 /**
- * The judge-model field: blank inherits the host model catalog default, and a
+ * The model-route field: blank inherits the host model catalog default, and a
  * non-blank draft must be a qualified provider/model route. An unparseable
  * draft blocks the save instead of storing a route nothing can resolve.
- * The new-card default model uses the same gate, so both fields accept exactly
- * the routes an execution can pin.
+ * The new-card default model uses this gate so it accepts exactly the routes
+ * an execution can pin.
  */
 function modelRouteField(field: string): FieldSpec {
   return {
     field,
+    entry: 'pick',
     format: value => typeof value === 'string' ? value : '',
     parse: (text) => {
       const trimmed = text.trim()
@@ -153,6 +157,11 @@ export interface TaskBoardSettings {
   announceToAgent?: boolean
   /** Prevent host idle sleep while sessions run or schedules are armed. */
   preventIdleSleep?: boolean
+  /**
+   * Whether the operator's own reverse proxy or tunnel may speak for the
+   * browser (default off). Volatile, so the board's fence reads it per request.
+   */
+  trustForwardedProxy?: boolean
   /** Subtask depth limit (1..3); 1 means a single level of subtasks. */
   maxSubtaskDepth?: number
   /** Roster-poll cadence in seconds while the board has work to reconcile. */
@@ -168,18 +177,6 @@ export interface TaskBoardSettings {
    * Tokens, not money: only DeepSeek's own routes are priced.
    */
   spendBudgetTokens?: number
-  /**
-   * GLOBAL native /goal switch (default off): the master control over whether
-   * this board starts a run with dsh's built-in /goal at all. Frozen per
-   * execution.
-   */
-  goalRunEnabled?: boolean
-  /** Goal acceptance for this board's executions (default on). */
-  goalVerification?: boolean
-  /** Judge model route for goal acceptance; blank inherits the host default. */
-  goalVerificationModel?: string
-  /** Judge reasoning effort; blank inherits the host default level. */
-  goalVerificationReasoningEffort?: string
   /**
    * Agent preset the create dialog of this board opens with. Blank pins
    * nothing, so a new card follows the deployment default as before.
@@ -204,6 +201,8 @@ export interface TaskBoardSettingsCardState extends CardShell {
   announceToAgent: CardFieldState
   /** Idle-system-sleep protection flag. */
   preventIdleSleep: CardFieldState
+  /** Forwarded-request trust flag. */
+  trustForwardedProxy: CardFieldState
   /** Subtask depth limit field. */
   maxSubtaskDepth: CardFieldState
   /** Roster-poll cadence field. */
@@ -212,14 +211,6 @@ export interface TaskBoardSettingsCardState extends CardShell {
   runLaunchWidth: CardFieldState
   /** Daily token cap field. */
   spendBudgetTokens: CardFieldState
-  /** GLOBAL native /goal switch. */
-  goalRunEnabled: CardFieldState
-  /** Goal-acceptance switch. */
-  goalVerification: CardFieldState
-  /** Judge model route field. */
-  goalVerificationModel: CardFieldState
-  /** Judge reasoning-effort field. */
-  goalVerificationReasoningEffort: CardFieldState
   /** New-card default agent preset. */
   cardDefaultMode: CardFieldState
   /** New-card default permission. */
@@ -259,21 +250,18 @@ export class TaskBoardSettingsCardController {
       booleanField('enabled'),
       booleanField('announceToAgent'),
       booleanField('preventIdleSleep'),
+      booleanField('trustForwardedProxy'),
       subtaskDepthField(),
       sessionPollField(),
       runLaunchWidthField(),
       spendBudgetField(),
-      booleanField('goalRunEnabled'),
-      booleanField('goalVerification'),
-      modelRouteField('goalVerificationModel'),
-      textField('goalVerificationReasoningEffort'),
       // The new-card defaults: blank is a real value every one of them keeps
-      // ("apply no default"), which is why they are staged like any other field
+      // ("apply no default"), which is why they are applied like any other field
       // and only their parse rules differ.
-      textField('cardDefaultMode'),
+      textField('cardDefaultMode', 'pick'),
       choiceField('cardDefaultPermission', TASK_PERMISSIONS),
       modelRouteField('cardDefaultModel'),
-      textField('cardDefaultReasoningEffort'),
+      textField('cardDefaultReasoningEffort', 'pick'),
     ])
     this.store = this.form.bind(() => this.projection())
   }
@@ -284,14 +272,11 @@ export class TaskBoardSettingsCardController {
       enabled: this.form.field('enabled'),
       announceToAgent: this.form.field('announceToAgent'),
       preventIdleSleep: this.form.field('preventIdleSleep'),
+      trustForwardedProxy: this.form.field('trustForwardedProxy'),
       maxSubtaskDepth: this.form.field('maxSubtaskDepth'),
       sessionPollSeconds: this.form.field('sessionPollSeconds'),
       runLaunchWidth: this.form.field('runLaunchWidth'),
       spendBudgetTokens: this.form.field('spendBudgetTokens'),
-      goalRunEnabled: this.form.field('goalRunEnabled'),
-      goalVerification: this.form.field('goalVerification'),
-      goalVerificationModel: this.form.field('goalVerificationModel'),
-      goalVerificationReasoningEffort: this.form.field('goalVerificationReasoningEffort'),
       cardDefaultMode: this.form.field('cardDefaultMode'),
       cardDefaultPermission: this.form.field('cardDefaultPermission'),
       cardDefaultModel: this.form.field('cardDefaultModel'),
@@ -359,16 +344,16 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
   const state = props.useTaskBoardSettingsCard(snapshot => snapshot)
   const disabled = !state.writable
   const [power, setPower] = useState<TaskBoardPowerSnapshot | undefined>()
-  const [verification, setVerification] = useState<TaskBoardVerificationOptions | undefined>()
+  const [modelCatalog, setModelCatalog] = useState<TaskBoardModelCatalog | undefined>()
   useEffect(() => {
     // The SSE channel already carries power on every real change and pushes
     // one frame on subscribe; polling the full /state snapshot every 5 s
     // re-cloned and re-serialized the whole ledger server-side for one field.
     let live = true
-    void fetch('api/task-board/verification')
+    void fetch('api/task-board/model-catalog')
       .then(r => r.ok ? r.json() : undefined)
-      .then((data: TaskBoardVerificationOptions | undefined) => {
-        if (data?.catalog && live) setVerification(data)
+      .then((data: TaskBoardModelCatalog | undefined) => {
+        if (data?.catalog && live) setModelCatalog(data)
       })
       .catch(() => {})
     const events = new EventSource('api/task-board/events')
@@ -382,54 +367,15 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
     }
     return () => { live = false; events.close() }
   }, [])
-  // The staged drafts drive the resolved preview, so an unsaved model or level
-  // change already shows what the next execution would freeze (including a
-  // reasoning-level fallback the target model forces).
-  const catalog: ModelCatalogView = verification?.catalog ?? { groups: [] }
-  const stagedSettings: VerificationSettings = {
-    enabled: state.goalVerification.text !== 'false',
-    model: state.goalVerificationModel.text,
-    reasoningEffort: state.goalVerificationReasoningEffort.text,
-  }
-  const preview = resolveContract(stagedSettings, catalog)
-  const inheritRoute = catalog.default
-  const modelChoices = [
-    {
-      value: '',
-      label: inheritRoute === undefined
-        ? t('settings.goalVerificationModelInheritUnknown')
-        : t('settings.goalVerificationModelInherit', { model: inheritRoute.provider + '/' + inheritRoute.model }),
-    },
-    ...catalog.groups.flatMap(group => group.models.map(model => ({
-      value: group.id + '/' + model.id,
-      label: (group.name ?? group.id) + ' · ' + (model.name ?? model.id),
-    }))),
-  ]
-  const stagedRoute = parseModelRoute(stagedSettings.model) ?? (inheritRoute === undefined ? undefined : { provider: inheritRoute.provider, model: inheritRoute.model })
-  const stagedEfforts = stagedRoute === undefined
-    ? []
-    : catalog.groups.find(group => group.id === stagedRoute.provider)?.models.find(model => model.id === stagedRoute.model)?.reasoning?.efforts ?? []
-  const effortChoices = [
-    {
-      value: '',
-      label: stagedRoute === undefined || stagedEfforts.length === 0
-        ? t('settings.goalVerificationEffortInheritUnknown')
-        : t('settings.goalVerificationEffortInherit', {
-          effort: catalog.groups.find(group => group.id === stagedRoute.provider)?.models
-            .find(model => model.id === stagedRoute.model)?.reasoning?.defaultEffort ?? t('settings.goalVerificationEffortInheritUnknown'),
-        }),
-    },
-    ...stagedEfforts.map(effort => ({ value: effort.id, label: effort.name ?? effort.id })),
-  ]
+  const catalog: ModelCatalogView = modelCatalog?.catalog ?? { groups: [] }
   const fieldProps = {
     overriddenLabel: t('settings.overridden'),
     resetLabel: t('settings.reset'),
     invalidLabel: t('settings.invalidNumber'),
     disabled,
   }
-  // The new-card-defaults topic reads the SAME catalog the acceptance fields
-  // and the create dialog read (session/modelCatalog, served here through the
-  // verification payload), normalized once into the roster the reasoning
+  // The new-card-defaults topic reads the SAME catalog the create dialog reads (session/modelCatalog, served here through the
+  // model-catalog payload), normalized once into the roster the reasoning
   // helpers below consume, so the default level can only offer levels the
   // chosen default model really declares.
   const defaultModels = modelOptionsFromCatalog(catalog)
@@ -473,13 +419,14 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
     >
       {/* The board's own settings are nested disclosure cards, so an expanded
           card reads as a short topic list: the board and its runtime behavior,
-          goal acceptance, and whatever a provider contributes (a provider
+          and whatever a provider contributes (a provider
           extension registers into the seat rendered last). Every one
           of them starts collapsed and shares this card's single save. */}
       <ul className={settingsCss.nestedCards}>
         <PluginSettingsCard
           t={t}
-          titleKey="settings.enabled"
+          density="nested"
+          titleKey="settings.enabledTopic"
           descriptionKey="settings.enabledCardHint"
           defaultOpen={false}
           hideFooter
@@ -490,7 +437,8 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <BooleanField
             id="settings-task-board-enabled"
             label={t('settings.enabled')}
-            hint={t('settings.enabledHint')}
+            hint={t('settings.enabledHintBrief')}
+            hintTitle={t('settings.enabledHint')}
             inheritLabel={t('settings.inherit')}
             onLabel={t('settings.on')}
             offLabel={t('settings.off')}
@@ -502,7 +450,8 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <BooleanField
             id="settings-task-board-announce"
             label={t('settings.announceToAgent')}
-            hint={t('settings.announceToAgentHint')}
+            hint={t('settings.announceToAgentHintBrief')}
+            hintTitle={t('settings.announceToAgentHint')}
             inheritLabel={t('settings.inherit')}
             onLabel={t('settings.on')}
             offLabel={t('settings.off')}
@@ -514,7 +463,8 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <BooleanField
             id="settings-task-board-prevent-idle-sleep"
             label={t('settings.preventIdleSleep')}
-            hint={t('settings.preventIdleSleepHint')}
+            hint={t('settings.preventIdleSleepHintBrief')}
+            hintTitle={t('settings.preventIdleSleepHint')}
             inheritLabel={t('settings.inherit')}
             onLabel={t('settings.on')}
             offLabel={t('settings.off')}
@@ -523,11 +473,26 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
             onEdit={(text) => { props.edit('preventIdleSleep', text) }}
             onReset={() => { props.resetField('preventIdleSleep') }}
           />
+          <BooleanField
+            id="settings-task-board-trust-forwarded-proxy"
+            label={t('settings.trustForwardedProxy')}
+            hint={t('settings.trustForwardedProxyHintBrief')}
+            hintTitle={t('settings.trustForwardedProxyHint')}
+            inheritLabel={t('settings.inherit')}
+            onLabel={t('settings.on')}
+            offLabel={t('settings.off')}
+            {...fieldProps}
+            {...state.trustForwardedProxy}
+            onEdit={(text) => { props.edit('trustForwardedProxy', text) }}
+            onReset={() => { props.resetField('trustForwardedProxy') }}
+          />
           <ValueField
             id="settings-task-board-session-poll"
             label={t('settings.sessionPollSeconds')}
-            hint={t('settings.sessionPollSecondsHint')}
+            hint={t('settings.sessionPollSecondsHintBrief')}
+            hintTitle={t('settings.sessionPollSecondsHint')}
             numeric
+            range={{ min: SESSION_POLL_MIN_SECONDS, max: SESSION_POLL_MAX_SECONDS, step: 1 }}
             {...fieldProps}
             {...state.sessionPollSeconds}
             onEdit={(text) => { props.edit('sessionPollSeconds', text) }}
@@ -536,7 +501,8 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <ChoiceField
             id="settings-task-board-subtask-depth"
             label={t('settings.maxSubtaskDepth')}
-            hint={t('settings.maxSubtaskDepthHint')}
+            hint={t('settings.maxSubtaskDepthHintBrief')}
+            hintTitle={t('settings.maxSubtaskDepthHint')}
             inheritLabel={t('settings.inherit')}
             choices={SUBTASK_DEPTH_CHOICES.map(value => ({
               value,
@@ -550,8 +516,10 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <ValueField
             id="settings-task-board-run-launch-width"
             label={t('settings.runLaunchWidth')}
-            hint={t('settings.runLaunchWidthHint')}
+            hint={t('settings.runLaunchWidthHintBrief')}
+            hintTitle={t('settings.runLaunchWidthHint')}
             numeric
+            range={{ min: RUN_LAUNCH_WIDTH_MIN, max: RUN_LAUNCH_WIDTH_MAX, step: 1 }}
             {...fieldProps}
             {...state.runLaunchWidth}
             onEdit={(text) => { props.edit('runLaunchWidth', text) }}
@@ -560,117 +528,14 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <ValueField
             id="settings-task-board-spend-budget"
             label={t('settings.spendBudgetTokens')}
-            hint={t('settings.spendBudgetTokensHint')}
+            hint={t('settings.spendBudgetTokensHintBrief')}
+            hintTitle={t('settings.spendBudgetTokensHint')}
             numeric
             {...fieldProps}
             {...state.spendBudgetTokens}
             onEdit={(text) => { props.edit('spendBudgetTokens', text) }}
             onReset={() => { props.resetField('spendBudgetTokens') }}
           />
-        </PluginSettingsCard>
-
-        <PluginSettingsCard
-          t={t}
-          titleKey="settings.runBehaviorTitle"
-          descriptionKey="settings.runBehaviorCardHint"
-          defaultOpen={false}
-          hideFooter
-          state={nestedShell}
-          onSave={props.save}
-          onDiscard={props.discard}
-        >
-          <BooleanField
-            id="settings-task-board-goal-run"
-            label={t('settings.goalRunGlobal')}
-            hint={t('settings.goalRunGlobalHint')}
-            inheritLabel={t('settings.inherit')}
-            onLabel={t('settings.on')}
-            offLabel={t('settings.off')}
-            {...fieldProps}
-            {...state.goalRunEnabled}
-            onEdit={(text) => { props.edit('goalRunEnabled', text) }}
-            onReset={() => { props.resetField('goalRunEnabled') }}
-          />
-        </PluginSettingsCard>
-
-        <PluginSettingsCard
-          t={t}
-          titleKey="settings.goalVerificationTitle"
-          descriptionKey="settings.goalVerificationCardHint"
-          defaultOpen={false}
-          hideFooter
-          state={nestedShell}
-          onSave={props.save}
-          onDiscard={props.discard}
-        >
-          <BooleanField
-            id="settings-task-board-goal-verification"
-          label={t('settings.goalVerification')}
-          hint={t('settings.goalVerificationHint')}
-          inheritLabel={t('settings.inherit')}
-          onLabel={t('settings.on')}
-          offLabel={t('settings.off')}
-          {...fieldProps}
-          {...state.goalVerification}
-          onEdit={(text) => { props.edit('goalVerification', text) }}
-          onReset={() => { props.resetField('goalVerification') }}
-        />
-          <ChoiceField
-            id="settings-task-board-goal-verification-model"
-            label={t('settings.goalVerificationModel')}
-            hint={t('settings.goalVerificationModelHint')}
-            inheritLabel={t('settings.inherit')}
-            choices={modelChoices}
-            {...fieldProps}
-            {...state.goalVerificationModel}
-            onEdit={(text) => { props.edit('goalVerificationModel', text) }}
-            onReset={() => { props.resetField('goalVerificationModel') }}
-          />
-          <ChoiceField
-            id="settings-task-board-goal-verification-effort"
-            label={t('settings.goalVerificationEffort')}
-            hint={t('settings.goalVerificationEffortHint')}
-            inheritLabel={t('settings.inherit')}
-            choices={effortChoices}
-            {...fieldProps}
-            {...state.goalVerificationReasoningEffort}
-            onEdit={(text) => { props.edit('goalVerificationReasoningEffort', text) }}
-            onReset={() => { props.resetField('goalVerificationReasoningEffort') }}
-          />
-          <p className={settingsCss.note}>{t('settings.goalVerificationResolved')}</p>
-          {preview.route === undefined
-            ? <p className={settingsCss.error}>{t('settings.goalVerificationRouteMissing')}</p>
-            : (
-              <ul className={settingsCss.resolvedList}>
-                <li>{t('settings.goalVerificationResolvedModel', { model: preview.route.provider + '/' + preview.route.model })}</li>
-                <li>
-                  {preview.route.reasoningEffort === undefined
-                    ? t('settings.goalVerificationResolvedNoEffort')
-                    : t('settings.goalVerificationResolvedEffort', { effort: preview.route.reasoningEffort })}
-                </li>
-                <li>
-                  {t('settings.goalVerificationResolvedSource', {
-                    source: preview.modelSource === 'inherit'
-                      ? t('settings.goalVerificationSourceInherit')
-                      : t('settings.goalVerificationSourceExplicit'),
-                  })}
-                </li>
-                <li>{t('settings.goalVerificationResolvedPreset', { threshold: String(preview.threshold) })}</li>
-              </ul>
-            )}
-          {preview.effortFallback !== undefined && (
-            <p className={settingsCss.note}>
-              {preview.effortFallback.resolved === undefined
-                ? t('settings.goalVerificationEffortFallbackNone', { requested: preview.effortFallback.requested })
-                : t('settings.goalVerificationEffortFallback', {
-                  requested: preview.effortFallback.requested,
-                  resolved: preview.effortFallback.resolved,
-                })}
-            </p>
-          )}
-          {stagedSettings.model.trim() !== '' && parseModelRoute(stagedSettings.model) === undefined && (
-            <p className={settingsCss.note}>{t('settings.goalVerificationModelInvalid')}</p>
-          )}
         </PluginSettingsCard>
 
         {/* New-card defaults: what the create dialog opens with, and what the
@@ -680,8 +545,10 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
             exactly as it did before this topic existed. */}
         <PluginSettingsCard
           t={t}
+          density="nested"
           titleKey="settings.cardDefaultsTitle"
-          descriptionKey="settings.cardDefaultsCardHint"
+          descriptionKey="settings.cardDefaultsCardBrief"
+          descriptionTitleKey="settings.cardDefaultsCardHint"
           defaultOpen={false}
           hideFooter
           state={nestedShell}
@@ -691,7 +558,8 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <CardDefaultPresetField
             id="settings-task-board-card-default-mode"
             label={t('new.agentPreset')}
-            hint={t('settings.cardDefaultModeHint')}
+            hint={t('settings.cardDefaultModeHintBrief')}
+            hintTitle={t('settings.cardDefaultModeHint')}
             presets={state.presets}
             {...fieldProps}
             {...state.cardDefaultMode}
@@ -701,7 +569,8 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <ChoiceField
             id="settings-task-board-card-default-permission"
             label={t('new.permission')}
-            hint={t('settings.cardDefaultPermissionHint')}
+            hint={t('settings.cardDefaultPermissionHintBrief')}
+            hintTitle={t('settings.cardDefaultPermissionHint')}
             inheritLabel={t('exec.permission.default')}
             choices={TASK_PERMISSIONS.map(id => ({ value: id, label: t(`exec.permission.${id}` as TaskBoardKey) }))}
             {...fieldProps}
@@ -712,7 +581,8 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
           <ChoiceField
             id="settings-task-board-card-default-model"
             label={t('new.model')}
-            hint={t('settings.cardDefaultModelHint')}
+            hint={t('settings.cardDefaultModelHintBrief')}
+            hintTitle={t('settings.cardDefaultModelHint')}
             inheritLabel={t('exec.model.default')}
             choices={modelChoiceRows(defaultModels)}
             {...fieldProps}
@@ -753,17 +623,19 @@ export function TaskBoardSettingsCard(props: TaskBoardSettingsCardProps) {
             seat draws nothing. */}
         {renderSlot('task-board.settings.section', { dispatch })}
       </ul>
-      {/* Live power facts and the battery caveat: small print under the topic
-          cards, separated from them, instead of two body-size paragraphs. */}
+      {/* Live power facts as label/value rows, then the battery caveat: quiet
+          small print that closes the card instead of a run-on sentence. */}
       <div className={settingsCss.power}>
-        <p className={settingsCss.powerLine}>
-          {t('settings.powerStatus', {
-            platform: power?.platform ?? t('settings.powerUnknown'),
-            phase: power?.phase ?? t('settings.powerUnknown'),
-            running: String(power?.runningSessions ?? 0),
-            schedules: String(power?.armedSchedules ?? 0),
-          })}
-        </p>
+        <dl className={settingsCss.powerFacts}>
+          <dt className={settingsCss.powerTerm}>{t('settings.powerPlatform')}</dt>
+          <dd className={settingsCss.powerValue}>{power?.platform ?? t('settings.powerUnknown')}</dd>
+          <dt className={settingsCss.powerTerm}>{t('settings.powerPhase')}</dt>
+          <dd className={settingsCss.powerValue}>{power?.phase ?? t('settings.powerUnknown')}</dd>
+          <dt className={settingsCss.powerTerm}>{t('settings.powerRunning')}</dt>
+          <dd className={settingsCss.powerValue}>{String(power?.runningSessions ?? 0)}</dd>
+          <dt className={settingsCss.powerTerm}>{t('settings.powerSchedules')}</dt>
+          <dd className={settingsCss.powerValue}>{String(power?.armedSchedules ?? 0)}</dd>
+        </dl>
         <p className={settingsCss.powerLine}>{t('settings.powerBoundary')}</p>
         {power?.lastError !== undefined && (
           <p className={settingsCss.powerError}>{t('settings.powerError', { error: power.lastError })}</p>

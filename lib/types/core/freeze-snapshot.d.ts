@@ -63,7 +63,7 @@ export declare function sanitizeFreezeSnapshot(value: unknown, extraKeys?: reado
 };
 /**
  * Parse the freeze-request format: a <<<FREEZE ... >>>FREEZE block whose body
- * requires the exact protocol headers for goal, progress, and next step, each followed by body lines.
+ * is 目标: / 进度: / 下一步: section headers, each followed by body lines.
  * The gate applies before returning: slash-command taint rejects the whole
  * request, sensitive patterns are redacted to markers, and each field is
  * capped at FREEZE_FIELD_BYTE_LIMIT UTF-8 bytes.

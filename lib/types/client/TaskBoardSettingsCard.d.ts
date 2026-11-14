@@ -17,6 +17,11 @@ export interface TaskBoardSettings {
     announceToAgent?: boolean;
     /** Prevent host idle sleep while sessions run or schedules are armed. */
     preventIdleSleep?: boolean;
+    /**
+     * Whether the operator's own reverse proxy or tunnel may speak for the
+     * browser (default off). Volatile, so the board's fence reads it per request.
+     */
+    trustForwardedProxy?: boolean;
     /** Subtask depth limit (1..3); 1 means a single level of subtasks. */
     maxSubtaskDepth?: number;
     /** Roster-poll cadence in seconds while the board has work to reconcile. */
@@ -32,18 +37,6 @@ export interface TaskBoardSettings {
      * Tokens, not money: only DeepSeek's own routes are priced.
      */
     spendBudgetTokens?: number;
-    /**
-     * GLOBAL native /goal switch (default off): the master control over whether
-     * this board starts a run with dsh's built-in /goal at all. Frozen per
-     * execution.
-     */
-    goalRunEnabled?: boolean;
-    /** Goal acceptance for this board's executions (default on). */
-    goalVerification?: boolean;
-    /** Judge model route for goal acceptance; blank inherits the host default. */
-    goalVerificationModel?: string;
-    /** Judge reasoning effort; blank inherits the host default level. */
-    goalVerificationReasoningEffort?: string;
     /**
      * Agent preset the create dialog of this board opens with. Blank pins
      * nothing, so a new card follows the deployment default as before.
@@ -67,6 +60,8 @@ export interface TaskBoardSettingsCardState extends CardShell {
     announceToAgent: CardFieldState;
     /** Idle-system-sleep protection flag. */
     preventIdleSleep: CardFieldState;
+    /** Forwarded-request trust flag. */
+    trustForwardedProxy: CardFieldState;
     /** Subtask depth limit field. */
     maxSubtaskDepth: CardFieldState;
     /** Roster-poll cadence field. */
@@ -75,14 +70,6 @@ export interface TaskBoardSettingsCardState extends CardShell {
     runLaunchWidth: CardFieldState;
     /** Daily token cap field. */
     spendBudgetTokens: CardFieldState;
-    /** GLOBAL native /goal switch. */
-    goalRunEnabled: CardFieldState;
-    /** Goal-acceptance switch. */
-    goalVerification: CardFieldState;
-    /** Judge model route field. */
-    goalVerificationModel: CardFieldState;
-    /** Judge reasoning-effort field. */
-    goalVerificationReasoningEffort: CardFieldState;
     /** New-card default agent preset. */
     cardDefaultMode: CardFieldState;
     /** New-card default permission. */

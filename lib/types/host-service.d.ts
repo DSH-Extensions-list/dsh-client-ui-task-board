@@ -7,61 +7,11 @@ import type { CardDefaults } from './core/card-defaults.ts';
 import { TaskBoardExtensionRegistry } from './host/extension-registry.ts';
 import type { TaskBoardExtension } from './core/extension.ts';
 import { type ScheduleMode } from './core/tasks.ts';
-import { type ModelCatalogView, type VerificationContract, type VerificationSettings } from './core/verification.ts';
+import type { ModelCatalogView } from './core/model-catalog.ts';
 import type { TaskPermission } from './core/handover.ts';
-/** One teammate the Host asks the Agent Teams service to spawn for a team run. */
-export interface TeamSpawnInput {
-    /** Session id of the run's Team Lead (the root task's execution session). */
-    leadSessionId: string;
-    /** Immutable lower-kebab-case teammate name, unique inside the Team. */
-    name: string;
-    /** Short description of the delegated responsibility. */
-    description: string;
-    /** The subtask's execution prompt. */
-    prompt: string;
-}
-/** Result of one teammate spawn attempt. */
-export interface TeamSpawnResult {
-    /** The teammate's session id when it reached the active edge. */
-    sessionId?: string;
-    /** Why the spawn failed: a thrown call, or a member that settled as failed. */
-    error?: string;
-}
+import { type ModelInfoResolver, type TaskBoardAttachmentStore } from './host/attachments.ts';
 /**
- * The Agent Teams capability the Host needs for team-mode runs. The plugin
- * builds it from the optional `agentTeams` service; it is absent when this
- * deployment does not serve that service, in which case a team run is refused
- * instead of silently degrading into a plain cascade.
- */
-export interface TaskBoardTeamDispatcher {
-    spawn(input: TeamSpawnInput): Promise<TeamSpawnResult>;
-}
-/**
- * Why an enforced goal execution settled failed while its acceptance DID run:
- * attempts were recorded and none of them passed. The judge answered about the
- * work and the work did not pass.
- */
-export declare const NO_MATCHING_PASS_VERIFICATION_REASON = "Goal acceptance: this execution has no matching acceptance pass record (acceptance did not run, did not pass, or belongs to another execution); the run is failed as unverified.";
-/**
- * Why an enforced goal execution settled failed with ZERO acceptance records:
- * the gate was never opened, so the judge never ran and nothing was ever judged
- * (issue #1837). The root cause is a session that declared completion in prose
- * instead of calling `update_goal(action: complete)` — a tool-adherence problem,
- * NOT a quality verdict on the delivery — so this reason says so and keeps the
- * two investigation directions apart.
- */
-export declare const NEVER_INVOKED_VERIFICATION_REASON = "Goal acceptance was not triggered: this execution has no acceptance record because it never called update_goal(action: complete). A statement of completion in chat does not trigger acceptance. This is not a quality rejection: the judge never evaluated the delivery.";
-/**
- * Why an enforced goal execution settled failed while its ONLY acceptance
- * records are INVALID: the judge answered but could not locate its own
- * rejection, so the board stopped calling it. This is NOT an evidence-backed
- * quality veto — the requirement is explicit that such a run must not be
- * described as one — but the execution still has no matching pass, so it ends
- * for lack of one, and the reason names that precisely.
- */
-export declare const INVALID_ONLY_VERIFICATION_REASON = "Goal acceptance is invalid: the judge produced no rejection tied to the task requirements and locatable evidence from this run. The board stopped calling the judge. This is not an evidence-backed quality rejection; acceptance itself was unusable, and the run ended without a matching pass. Check the acceptance environment and evidence visibility, or clear invalid records with task_board_manage(action=reset-verification) and complete the goal again.";
-/**
- * Provenance of one cron-triggered cascade: when the rule fired and the zone
+ * Provenance of one cron-triggered run: when the rule fired and the zone
  * its wall clock was read in. Passed into every launched prompt of that run so
  * a scheduled job knows its own clock rather than inferring one.
  */
@@ -88,6 +38,8 @@ export declare class TaskBoardHostService {
     readonly ledger: HostTaskLedger;
     readonly runner: HostExecutionRunner;
     readonly power: PowerInhibitor;
+    /** The official attachment storage, read live so a late mount is honoured. */
+    private readonly attachmentStore;
     private readonly listeners;
     /** The one recurring timer: the session-roster poll. */
     private pollTimer;
@@ -117,12 +69,9 @@ export declare class TaskBoardHostService {
      */
     private readonly unreadablePolls;
     private preventIdleSleep;
-    private readonly verificationSettings;
-    private readonly verificationCatalog;
-    private readonly team;
+    /** Live reader of the host model catalog; frozen per run group. */
+    private readonly modelCatalog;
     private readonly timers;
-    /** Live reader of the global native-/goal switch; frozen per execution. */
-    private readonly goalRunEnabled;
     /** Live reader of the deployment's new-card defaults (published and applied per create). */
     private readonly cardDefaults;
     /**
@@ -174,24 +123,14 @@ export declare class TaskBoardHostService {
          * without remounting the row. Absent means the deployment configures none.
          */
         cardDefaults?: () => CardDefaults;
-        team?: TaskBoardTeamDispatcher;
         timers?: HostTimerFace;
         /**
-         * Live GLOBAL native /goal switch (a volatile config read). Read ONCE per
-         * execution, at launch, and carried by value from then on: a settings edit
-         * made while a run is in flight must not arm, disarm or otherwise change the
-         * goal/acceptance contract of that run. Absent means OFF, which is the
-         * default for every deployment that never configured it.
+         * The host model catalog the card routes and reasoning levels resolve
+         * against, read live so a deployment that mounts the model service after the
+         * board still gains it. Absent means "no capability evidence": a pinned
+         * effort is then not sent at all.
          */
-        goalRunEnabled?: () => boolean;
-        /**
-         * Live acceptance settings (volatile config reads). Absent keeps goal
-         * acceptance OFF for every execution this service opens, which is what a
-         * programmatic mount without the settings domain gets.
-         */
-        verificationSettings?: () => VerificationSettings;
-        /** The host model catalog the acceptance contract resolves its route from. */
-        verificationCatalog?: () => Promise<ModelCatalogView | undefined>;
+        modelCatalog?: () => Promise<ModelCatalogView | undefined>;
         /**
          * Live admission width for run launches: the number of launches (one
          * session creation and its prompt each) that may be in flight at once. Read
@@ -211,6 +150,26 @@ export declare class TaskBoardHostService {
          * no readable usage ledger. Defaults to the family usage ledger reader.
          */
         spendUsedToday?: (now: number) => number | undefined;
+        /**
+         * The official attachment storage, read at request time. Absent means the
+         * deployment stores no attachments: every attachment action is then
+         * refused and the board publishes no attachment limits.
+         */
+        attachments?: () => TaskBoardAttachmentStore | undefined;
+        /**
+         * The model-info reader the image preflight uses. Absent means the
+         * deployment serves no model information, and a route whose modalities are
+         * unknown is allowed.
+         */
+        modelInfo?: () => ModelInfoResolver | undefined;
+        /**
+         * Whether this deployment runs the legacy Agent Teams runtime. Read at
+         * launch, only for a run the board is about to force under the dispatcher
+         * preset: such a deployment cannot orchestrate, so the run fails closed on
+         * the card instead of deadlocking in a session nobody answers (issue #2031).
+         * Absent means "not proven legacy", which keeps the force exactly as it is.
+         */
+        legacyAgentTeams?: () => boolean;
     });
     start(): void;
     /**
@@ -223,6 +182,15 @@ export declare class TaskBoardHostService {
      * @param sessionPollSeconds - roster-poll cadence in seconds (clamped).
      */
     setConfiguration(active: boolean, preventIdleSleep: boolean, sessionPollSeconds?: number): void;
+    /**
+     * The board's published snapshot.
+     *
+     * Every read path serializes this object — the HTTP `state` answer, the
+     * `action` answer through {@link apply}, and the remote bridge's
+     * `board.snapshot` — so a provider's integration credentials are stripped
+     * once, here, instead of at each exit. The ledger keeps them verbatim for the
+     * provider's own in-process read.
+     */
     snapshot(): TaskBoardSnapshot;
     /**
      * Admit one external provider. Idempotent by extension id; the returned
@@ -230,17 +198,11 @@ export declare class TaskBoardHostService {
      */
     registerExtension(extension: TaskBoardExtension): () => void;
     /**
-     * The acceptance configuration the settings card displays: the live settings,
-     * the contract they resolve to, and the host catalog the choices come from.
-     *
-     * The card shows the RESOLVED route, not the raw configuration, so "inherit
-     * host" reads as the concrete model and reasoning level the next execution
-     * will actually freeze, including any recorded effort fallback.
-     * @returns the resolved acceptance options.
+     * The host model catalog the settings card's model and reasoning-level
+     * choices come from.
+     * @returns the catalog, or an empty one when this deployment serves none.
      */
-    verificationOptions(): Promise<{
-        settings: VerificationSettings;
-        contract: VerificationContract;
+    modelCatalogOptions(): Promise<{
         catalog: ModelCatalogView;
     }>;
     /** SSE frame payload; deliberately skips the tasks deep-clone of {@link snapshot}. */
@@ -264,6 +226,25 @@ export declare class TaskBoardHostService {
      * @returns the action, with an inherited workspace on a root creation.
      */
     private withInheritedWorkspace;
+    /**
+     * Apply an action whose attachments the Host proved against the official
+     * storage first.
+     *
+     * This is the board's trust boundary for attachment metadata: the browser
+     * asserts the size, the type and the digest of every object it uploaded, and
+     * the Host reads the stored objects back (an image is compared, a file is
+     * streamed and its digest recomputed) before the ledger commits the claim.
+     * An attachment the storage cannot prove is refused, so a spoofed client
+     * claim never becomes a stored fact.
+     */
+    applyVerified(requestId: string, action: TaskBoardAction, initiator?: string): Promise<TaskBoardSnapshot>;
+    /**
+     * Prove every attachment of an action against the official storage.
+     *
+     * An action without attachments is untouched: the board keeps working in a
+     * deployment that serves no attachment storage at all.
+     */
+    private verifyActionAttachments;
     apply(requestId: string, action: Extract<TaskBoardAction, {
         kind: 'extension-action';
     }>, initiator?: string): Promise<TaskBoardSnapshot>;
@@ -298,18 +279,16 @@ export declare class TaskBoardHostService {
     dispose(): void;
     private launch;
     /**
-     * Read the acceptance contract one run group freezes, in the order the board
-     * has always read it: the acceptance settings, then the global native-/goal
-     * switch, then the model catalog that both resolves the contract's route and
-     * decides the reasoning effort the session may be given.
+     * Read the model catalog one run group freezes. The catalog is what decides
+     * whether a card's pinned reasoning level may be sent to the session.
      */
-    private freezeRunContract;
+    private readRunCatalog;
     /**
-     * A {@link RunContractFreezer} that reads once and hands the SAME value to
+     * A {@link RunCatalogFreezer} that reads once and hands the SAME value to
      * every later caller of one run group. A read that fails is not cached: the
      * next member reads again, exactly as a per-execution read would have.
      */
-    private contractFreezerForRunGroup;
+    private catalogFreezerForRunGroup;
     /**
      * Give back the occurrence a launch consumed, for a launch that never reached
      * a session: a failed launch, or one the Host abandoned while it was still
@@ -317,15 +296,6 @@ export declare class TaskBoardHostService {
      * session, are never refunded.
      */
     private refundUnstartedSchedule;
-    private scheduleTeammate;
-    /**
-     * Spawn one teammate inside the Lead session and attach the teammate's
-     * session to the subtask execution, so the existing session monitor settles
-     * it from the teammate's own turn like any other execution. A spawn that
-     * fails settles the subtask as failed immediately, which then folds into the
-     * Lead's cascade verdict.
-     */
-    private spawnTeammate;
     /**
      * One roster pass, and whether it could read the session tree.
      *
@@ -349,9 +319,25 @@ export declare class TaskBoardHostService {
      * reads no roster at all, and a read that fails mints a fresh conversation
      * exactly as an unknown roster always did.
      * @param task - the task about to run.
+     * @param force - continue the settled session regardless of the card's own
+     *   opt-in (a rework), which the reuse rule accepts without waiving any of its
+     *   evidence conditions.
      * @returns the session id to continue in, or undefined for a fresh session.
      */
     private reuseSessionFor;
+    /**
+     * The session a rework continues, or the refusal that says why it cannot.
+     *
+     * A rework exists for one conversation — the one the reviewer read before
+     * sending the work back — so the evidence that this Host still reaches it is
+     * required, exactly as it is for a card that opted into reuse. What a rework
+     * does NOT get is the fresh-conversation fallback: launching there would hand
+     * the reviewer's instructions to an agent that never saw the work, so the run
+     * fails with a readable reason instead.
+     * @param task - the card being reworked.
+     * @returns the session id this rework continues in.
+     */
+    private reworkSessionFor;
     /** Reuse the session list this poll already fetched: one list RPC per tick, not 1 + E. */
     private reconcileExecutions;
     /**
@@ -364,30 +350,6 @@ export declare class TaskBoardHostService {
      * each streak is logged, so the Host log names the session.
      */
     private settleAndNotify;
-    /**
-     * Remove one execution's acceptance-only detail after it PASSED and settled.
-     *
-     * Deliberately narrow: only the acceptance mechanism's own per-attempt
-     * material (findings, invalid diagnostics, the bulky judge side) is removed,
-     * and only for THIS execution, keyed by its own id in the ledger it belongs
-     * to. No user file, task artifact, raw session history or other execution's
-     * record is read or written. Idempotent by the record's own state, and it
-     * clearly never touches a run that did not pass (the caller's guard) — a
-     * failed or invalid execution keeps everything a repair or a review needs.
-     * @param taskId - the task whose execution settled.
-     * @param executionId - the settled execution.
-     */
-    private cleanupAcceptanceDetail;
-    /**
-     * Catch-up pass: clean the acceptance detail of every execution that PASSED
-     * and settled but whose cleanup did not finish (a crash, a failed write, a
-     * Host killed mid-cleanup).
-     *
-     * The same bounds as any other cleanup apply — only a real pass record on a
-     * settled execution is touched — so this can never delete material belonging
-     * to an execution that did not pass, and never a user file.
-     */
-    private cleanupPendingAcceptanceDetail;
     private noteUnreadableInspection;
     /** Drop the armed schedule timer and forget its target. */
     private clearScheduleTimer;
@@ -417,25 +379,15 @@ export declare class TaskBoardHostService {
     private onScheduleFire;
     private armedSchedules;
     /**
-     * Launch one run set. The root goes first and receives the run shape in its
-     * prompt (which members this run opens, and how they run); every plain-cascade
-     * member then launches on its own so one refused participant cannot hold the
-     * others back. A team run's members are spawned inside the root's Lead
-     * session instead, once that session exists.
+     * Launch the one run a run request opened. A run request names one card and
+     * opens one execution for it; the card's own session dispatches its subtasks
+     * as subagents, so nothing else is enqueued here.
      *
-     * Every launch of one run set goes through the admission queue, which admits
-     * at most `runLaunchWidth` of them at a time — the whole subtree still opens,
-     * members just enter the running column in batches. Order inside the group is
-     * the order they are enqueued here, so the root's session always exists before
-     * any member's, and one member's launch settling (or failing) is what admits
-     * the next. All members share the one contract this group freezes.
+     * The launch still goes through the admission queue, which admits at most
+     * `runLaunchWidth` launches at a time — that bound now applies across
+     * concurrent runs rather than across the members of one run.
      */
     private dispatchRuns;
-    /**
-     * Move one execution's applicability without touching its frozen contract or
-     * its recorded attempts (used when the run's goal form becomes known).
-     */
-    private setApplicability;
     private scheduleLaunch;
     /**
      * Hand one launch to the admission queue, or abandon it on the spot when the

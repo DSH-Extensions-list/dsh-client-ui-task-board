@@ -13,13 +13,14 @@ import { t, type TaskBoardKey } from '../locales.ts'
 import { SCHEDULE_PRESETS } from '../schedule-presets.ts'
 import { defaultZonedInputValue, nextRunLabel, parseZonedInput, runCapOption, zonedInputValue, zoneChoices } from '../schedule-zone.ts'
 import { CollapsibleSection, ModalShell, TaskContentFields, TaskTagFields, cleanTags } from './TaskForm.tsx'
+import { AttachmentField, type AttachmentSelection } from './AttachmentField.tsx'
+import { dedupeAttachments, type TaskAttachment } from '../../core/attachment.ts'
 import type { OverlayPhase } from './overlay.tsx'
 import { formatHostTimestamp } from './TaskCard.tsx'
 import { readParseModelPreference, writeParseModelPreference } from './parse-model-pref.ts'
 import { inheritPresetLabel, presetChoiceRows, presetLabel } from './preset-label.ts'
 import { ReasoningEffortField } from './ReasoningEffortField.tsx'
-import { reconcileReasoningEffort } from './model-options.ts'
-import { parentAwaitsTeamRunPromotion, promoteParentForTeamRun } from './team-run-promotion.ts'
+import { modelDisplayLabel, reconcileReasoningEffort } from './model-options.ts'
 import css from '../board.module.css'
 
 export interface NewTaskModalProps {
@@ -42,6 +43,20 @@ export interface NewTaskModalProps {
   parentTask?: TaskRecord
   /** Which leg of the enter/exit motion pair the surface is on. */
   phase?: OverlayPhase
+}
+
+/**
+ * Mark one staged attachment row: the upload state and the failure reason.
+ */
+function markStaged(
+  selection: AttachmentSelection,
+  id: string,
+  patch: { pending?: boolean; error?: string },
+): AttachmentSelection {
+  return {
+    ...selection,
+    staged: selection.staged.map(staged => staged.id === id ? { ...staged, ...patch } : staged),
+  }
 }
 
 /** New-task form overlay. */
@@ -78,10 +93,6 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
   const [reasoningEffort, setReasoningEffort] = useState(seed.reasoningEffort)
   const inheritedPermission = parentTask === undefined ? undefined : effectiveTaskPermission(parentTask)
   const [reuseSession, setReuseSession] = useState(initialTask?.reuseSession ?? false)
-  // Unchecked by default: a new task runs one plain turn unless the user opts
-  // into dsh's built-in /goal here. A duplicate keeps the original card's choice.
-  const [goalRun, setGoalRun] = useState(initialTask?.goalRun ?? false)
-  const [skipVerification, setSkipVerification] = useState(initialTask?.skipVerification ?? false)
   const [scheduleEnabled, setScheduleEnabled] = useState(initialTask?.schedule?.enabled ?? false)
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(initialTask?.schedule?.mode ?? 'cron')
   const [scheduleCron, setScheduleCron] = useState(initialTask?.schedule?.cron ?? '')
@@ -102,15 +113,18 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
     initialTask?.handover?.references !== undefined ? initialTask.handover.references.join('\n') : '',
   )
   const [tags, setTags] = useState<TaskTag[]>(initialTask?.tags ?? [])
+  // The card's attachments: what a duplicated card already carries, plus the
+  // files staged locally. A staged file is a local preview until the card is
+  // SAVED: the upload happens on save, never on selection.
+  const [attachments, setAttachments] = useState<AttachmentSelection>({
+    persisted: initialTask?.attachments ?? [],
+    staged: [],
+  })
+  const [attachmentError, setAttachmentError] = useState<string | undefined>(undefined)
   const [archiveOriginal, setArchiveOriginal] = useState(true)
   const [error, setError] = useState<string | undefined>(undefined)
   const [pending, setPending] = useState(false)
   const [options, setOptions] = useState(controller.getSnapshot().executionOptions)
-  // Live GLOBAL native-/goal switch. The new-task form never rewrites a stored
-  // preference from it: the checkbox stays operable and is explained while the
-  // master switch is off, and the user's own choice is what a later re-enable
-  // restores.
-  const [goalRunEnabled, setGoalRunEnabled] = useState(controller.getSnapshot().host?.goalRunEnabled === true)
   // "Parse pasted text" (issue #1540) exists only when the deployment carries a
   // parse face; the section stays hidden otherwise.
   const [canParse] = useState(controller.getSnapshot().canParseTask === true)
@@ -136,7 +150,6 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
     () => controller.subscribe(() => {
       const snapshot = controller.getSnapshot()
       setOptions(snapshot.executionOptions)
-      setGoalRunEnabled(snapshot.host?.goalRunEnabled === true)
     }),
     [controller],
   )
@@ -229,6 +242,24 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
     // empty name, and an empty list is expressed by omitting the field.
     const tagList = cleanTags(tags)
     setPending(true)
+    // The staged files are uploaded NOW, because the card is being saved: the
+    // upload is what turns a local file into a stored object the card can
+    // reference. A card the user abandons never uploads anything.
+    const uploaded: TaskAttachment[] = []
+    for (const staged of attachments.staged) {
+      setAttachments(current => markStaged(current, staged.id, { pending: true, error: undefined }))
+      try {
+        const attachment = await controller.uploadAttachment(staged.file, staged.kind)
+        if (attachment === undefined) throw new Error(t('new.attachments.unavailable'))
+        uploaded.push(attachment)
+      } catch (uploadError) {
+        const message = uploadError instanceof Error ? uploadError.message : String(uploadError)
+        setAttachments(current => markStaged(current, staged.id, { pending: false, error: message }))
+        setPending(false)
+        setError(message)
+        return
+      }
+    }
     const task = await controller.createTaskConfirmed({
       title,
       description,
@@ -246,9 +277,12 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
       ...(model === '' ? {} : { model }),
       ...(reasoningEffort === '' ? {} : { reasoningEffort }),
       ...(reuseSession ? { reuseSession: true } : {}),
-      ...(goalRun ? { goalRun: true } : {}),
-      ...(skipVerification ? { skipVerification: true } : {}),
       ...(tagList.length > 0 ? { tags: tagList } : {}),
+      ...(attachments.persisted.length + uploaded.length > 0
+        // The storage is content-addressed: the same content uploaded twice
+        // answers with one identifier, and the card may claim it once.
+        ? { attachments: dedupeAttachments([...attachments.persisted, ...uploaded]) }
+        : {}),
       schedule: scheduleEnabled
         ? scheduleMode === 'once'
           ? {
@@ -273,11 +307,6 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
       setError(controller.getSnapshot().transportError ?? t('new.required'))
       return
     }
-    // The join is confirmed, so a parent that just gained a subtask is opted in
-    // where Agent Teams are served. The write is a convenience, not part of the
-    // creation: a refused one (the card was archived meanwhile) already
-    // surfaced through the snapshot and never fails the created task.
-    await promoteParentForTeamRun(controller, parentTask)
     if (isDuplicate && archiveOriginal && initialTask !== undefined) {
       if (onDuplicateSuccess !== undefined) {
         await onDuplicateSuccess(initialTask.id)
@@ -330,9 +359,13 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
       ? t('exec.permission.default')
       : t('exec.permission.inheritParent', { permission: t(`exec.permission.${inheritedPermission}` as TaskBoardKey) })
     : t(`exec.permission.${permission}` as TaskBoardKey)
+  // The pinned model is shown in the shared display form, so a model two
+  // providers publish stays tellable apart in the collapsed line too. A
+  // route the roster does not describe keeps its own id: the display never
+  // invents a provider for a route it cannot resolve.
   const modelLabel = model === ''
     ? t('exec.model.default')
-    : (options.models ?? []).find(item => item.id === model)?.name ?? model
+    : modelDisplayLabel(models.find(item => item.id === model) ?? { id: model })
   // The effort is part of the model pin, so a pinned one rides the model's own
   // summary entry instead of standing as a region-level value of its own.
   const modelSummary = reasoningEffort === '' ? modelLabel : `${modelLabel} · ${reasoningEffort}`
@@ -346,14 +379,15 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
     permissionLabel,
     ...(model === '' ? [] : [modelSummary]),
   ].join(' · ')
+  // The collapsed line of the attachment region: how many objects the card
+  // will carry once it is saved.
+  const attachmentCount = attachments.persisted.length + attachments.staged.length
+  const attachmentSummary = attachmentCount === 0
+    ? t('new.summary.none')
+    : t('new.summary.attachmentCount', { count: String(attachmentCount) })
   const tagCount = cleanTags(tags).length
   const labelsSummary = tagCount === 0 ? t('new.summary.none') : t('new.summary.labelCount', { count: String(tagCount) })
-  const runSummary = [
-    // A card whose goal option is on but whose master switch is off will run one
-    // plain turn: the collapsed line says the truth rather than the stored value.
-    goalRun && goalRunEnabled ? t('new.summary.multiRound') : t('new.summary.singleRound'),
-    ...(reuseSession ? [t('exec.reuseSession')] : []),
-  ].join(' · ')
+  const runSummary = reuseSession ? t('exec.reuseSession') : t('new.summary.none')
   const handoverSummary = freezeText.trim() !== '' || handoverText.trim() !== ''
     ? t('new.summary.filled')
     : t('new.summary.none')
@@ -414,7 +448,7 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
               >
                 <option value="">{t('exec.model.default')}</option>
                 {models.map(option => (
-                  <option key={option.id} value={option.id}>{option.name ?? option.id}</option>
+                  <option key={option.id} value={option.id}>{modelDisplayLabel(option)}</option>
                 ))}
               </select>
               {parsePending
@@ -426,7 +460,7 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
                 : (
                   <button
                     type="button"
-                    className={css.primaryButton}
+                    className={css.ghostButton}
                     disabled={parseText.trim() === ''}
                     onClick={() => { void runParse() }}
                   >
@@ -444,9 +478,6 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
           <p className={css.detailText} data-dsh-part="subtask-inherit">
             {t('detail.parent')}: {parentTask.title} · {t('new.subtaskInherit')}
           </p>
-          {parentAwaitsTeamRunPromotion(controller, parentTask) && (
-            <p className={css.detailText}>{t('exec.teamRunAutoHint')}</p>
-          )}
         </>
       )}
 
@@ -460,7 +491,7 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
           onPromptChange={setPrompt}
         />
         {isDuplicate && (
-          <label className={css.checkboxLabel}>
+          <label className={css.scheduleToggle}>
             <input
               type="checkbox"
               checked={archiveOriginal}
@@ -473,6 +504,21 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
 
       <CollapsibleSection title={t('new.section.labels')} summary={labelsSummary}>
         <TaskTagFields tags={tags} knownTags={collectKnownTags(controller.getSnapshot().tasks)} onChange={setTags} />
+      </CollapsibleSection>
+
+      <CollapsibleSection
+        title={t('new.section.attachments')}
+        summary={attachmentSummary}
+        forceOpen={attachmentError !== undefined}
+      >
+        <AttachmentField
+          selection={attachments}
+          onChange={setAttachments}
+          limits={controller.getSnapshot().host?.attachmentLimits}
+          disabled={pending}
+          onError={message => { setAttachmentError(message) }}
+        />
+        {attachmentError !== undefined && <p className={css.formError}>{attachmentError}</p>}
       </CollapsibleSection>
 
       <CollapsibleSection title={t('new.section.execution')} summary={executionSummary}>
@@ -549,7 +595,7 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
             <option value="">{t('exec.model.default')}</option>
             {!modelKnown && <option value={model}>{model}{t('exec.model.unknown')}</option>}
             {models.map(item => (
-              <option key={item.id} value={item.id}>{item.name ?? item.id}</option>
+              <option key={item.id} value={item.id}>{modelDisplayLabel(item)}</option>
             ))}
           </select>
         </label>
@@ -573,30 +619,6 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
           <span>{t('exec.reuseSession')}</span>
         </label>
         <p className={css.detailText}>{t('exec.reuseSessionHint')}</p>
-
-        <label className={css.scheduleToggle}>
-          <input
-            type="checkbox"
-            checked={goalRun}
-            // Always operable: the global switch decides whether the choice
-            // takes effect, never whether it may be stated, and the state (and a
-            // duplicate's template) is never rewritten by it.
-            onChange={event => { setGoalRun(event.target.checked) }}
-          />
-          <span>{t('exec.goalRun')}</span>
-        </label>
-        <p className={css.detailText}>{t('exec.goalRunHint')}</p>
-        {!goalRunEnabled && <p className={css.detailText}>{t('settings.goalRunGlobalDisabledTaskOption')}</p>}
-
-        <label className={css.scheduleToggle}>
-          <input
-            type="checkbox"
-            checked={skipVerification}
-            onChange={event => { setSkipVerification(event.target.checked) }}
-          />
-          <span>{t('exec.skipVerification')}</span>
-        </label>
-        <p className={css.detailText}>{t('exec.skipVerificationHint')}</p>
       </CollapsibleSection>
 
       <CollapsibleSection

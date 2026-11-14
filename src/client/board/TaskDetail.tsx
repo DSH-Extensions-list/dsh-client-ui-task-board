@@ -4,100 +4,202 @@
  * delete (with confirmation), manual status moves, and a jump to the
  * execution's session transcript.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { BoardController, ControllerSnapshot } from '../../core/controller.ts'
 import type { TaskBoardExtensionActionRequest, TaskBoardExtensionDispatch } from '../../core/extension.ts'
 import { useTaskBoardSeats } from '../seats.tsx'
 import { isValidCron } from '../../core/schedule.ts'
-import { MANUAL_STATUSES, TASK_PERMISSIONS, canMoveTask, hasOpenExecution, tagTone, type ExecutionRecord, type ScheduleMode, type TaskPermission, type TaskRecord } from '../../core/tasks.ts'
+import { MANUAL_STATUSES, TASK_PERMISSIONS, canMoveTask, hasOpenExecution, tagTone, type ScheduleMode, type TaskPermission, type TaskRecord } from '../../core/tasks.ts'
 import { canEditTaskContent } from '../../core/use-cases/task-update.ts'
 import { requiresPermissionConfirmation } from '../../core/handover.ts'
-import { DEFAULT_SUBTASK_DEPTH, directSubtasks, joinsCascadeRun, taskDepth } from '../../core/subtask.ts'
+import { DEFAULT_SUBTASK_DEPTH, descendantTasks, directSubtasks, joinsCascadeRun, taskDepth } from '../../core/subtask.ts'
 import { t, type TaskBoardKey } from '../locales.ts'
+import { attachmentImageUrl } from '../host-api.ts'
+import { formatAttachmentBytes } from './AttachmentField.tsx'
 import { SCHEDULE_PRESETS } from '../schedule-presets.ts'
 import { budgetLabel, defaultZonedInputValue, endedLabel, nextRunLabel, parseZonedInput, runCapOption, skippedLabel, zonedInputValue, zoneChoices } from '../schedule-zone.ts'
 import css from '../board.module.css'
 import { ConfirmDialog } from './ConfirmDialog.tsx'
 import { EditTaskModal, EditTagsModal } from './EditTaskModal.tsx'
-import { IconClose, IconPlus, IconSession } from './icons.tsx'
+import { IconClose, IconPlus } from './icons.tsx'
 import { LinkSubtaskModal } from './LinkSubtaskModal.tsx'
 import { NewTaskModal } from './NewTaskModal.tsx'
 import { useDialog, usePresence, type OverlayPhase } from './overlay.tsx'
 import { inheritPresetLabel, presetLabel } from './preset-label.ts'
 import { ReasoningEffortField } from './ReasoningEffortField.tsx'
-import { reconcileReasoningEffort } from './model-options.ts'
+import { modelDisplayLabel, reconcileReasoningEffort } from './model-options.ts'
 import { formatHostTimestamp, formatTime } from './TaskCard.tsx'
 import { STATUS_KEY } from './status-key.ts'
-import { VerificationReport } from './VerificationReport.tsx'
 import { ClampedMarkdown } from './ClampedMarkdown.tsx'
+import { EXECUTION_RESULT_KEY, ExecutionLog } from './ExecutionLog.tsx'
 
-/** Execution outcome → locale key. */
-const RESULT_KEY: Record<NonNullable<ExecutionRecord['result']>, TaskBoardKey> = {
-  succeeded: 'detail.result.succeeded',
-  failed: 'detail.result.failed',
-  cancelled: 'detail.result.cancelled',
+/** One choice of a compact action menu. */
+interface ActionMenuItem {
+  /** Stable identity of the choice (the status id, or an action name). */
+  key: string
+  label: string
+  disabled: boolean
+  title?: string
+  onSelect: () => void
 }
 
-/** One execution-history row. */
-function ExecutionRow({ execution, timeZone, onOpen }: { execution: ExecutionRecord; timeZone?: string; onOpen: (sessionId: string) => void }) {
-  const result = execution.result
-  // An external record is one the Host never observed running: no session, no
-  // spinner, and a named outside agent instead of the initiating session. The
-  // data attribute keeps the distinction machine-readable too.
-  const external = execution.external === true
+/**
+ * A compact action menu: one trigger on the panel's control track, the choices
+ * only while it is open, Escape or an outside press to close, and focus back on
+ * the trigger afterwards. The panel's dialog owns Escape on `document` in the
+ * capture phase, so the menu answers from the window leg of the same event —
+ * otherwise the press would close the whole detail view under the menu.
+ */
+function ActionMenu({ label, items, disabled }: {
+  label: string
+  items: readonly ActionMenuItem[]
+  disabled: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const menuId = useId()
+
+  /** Close the menu; a keyboard user gets the trigger back instead of the document body. */
+  const close = useCallback((restoreFocus: boolean): void => {
+    setOpen(false)
+    if (restoreFocus) triggerRef.current?.focus()
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.stopPropagation()
+      setOpen(false)
+      triggerRef.current?.focus()
+    }
+    const onPointerDown = (event: Event): void => {
+      const root = rootRef.current
+      if (root !== null && event.target instanceof Node && root.contains(event.target)) return
+      setOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    document.addEventListener('mousedown', onPointerDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+      document.removeEventListener('mousedown', onPointerDown, true)
+    }
+  }, [open])
+
+  // Focus lands on the first usable choice, so the menu is usable without a
+  // mouse and Tab never has to walk the panel behind it.
+  useEffect(() => {
+    if (!open) return
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled])')?.focus()
+  }, [open])
+
   return (
-    <li className={css.executionRow} data-result={result} data-external={external ? 'true' : undefined}>
-      <span className={css.executionBadge} data-result={result}>
-        {result === undefined ? t('detail.result.running') : t(RESULT_KEY[result])}
-      </span>
-      <span className={css.executionTimes}>
-        {t('detail.executionStarted')} {formatTime(execution.startedAt, timeZone)}
-        {execution.endedAt !== undefined && ` · ${t('detail.executionEnded')} ${formatTime(execution.endedAt, timeZone)}`}
-      </span>
-      {external && execution.initiatedBy !== undefined && (
-        <span className={css.executionTimes} title={execution.initiatedBy}>
-          {t('detail.execution.external', { agent: execution.initiatedBy })}
-        </span>
+    <div className={css.menuRoot} ref={rootRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={css.ghostButton}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={menuId}
+        disabled={disabled}
+        onClick={() => { setOpen(!open) }}
+      >
+        {label}
+        <span className={css.menuChevron} data-open={open} aria-hidden="true" />
+      </button>
+      {open && (
+        <div ref={menuRef} id={menuId} className={css.menuPanel} role="menu" aria-label={label}>
+          {items.map(item => (
+            <button
+              key={item.key}
+              type="button"
+              role="menuitem"
+              className={css.menuItem}
+              disabled={item.disabled}
+              title={item.title}
+              onClick={() => { close(true); item.onSelect() }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       )}
-      {!external && execution.initiatedBy !== undefined && (
-        <span className={css.executionTimes} title={execution.initiatedBy}>
-          {t('detail.execution.initiator', { session: execution.initiatedBy })}
-        </span>
+    </div>
+  )
+}
+
+/**
+ * One folded region of the detail panel.
+ *
+ * It reuses the task form's region contract verbatim — `.formSection`, the
+ * chevron drawn from borders, the one-line summary, `data-open`, the
+ * `data-dsh-part="form-section"` part the semantic-attribute contract already
+ * owns — and adds the two things a panel fold needs that a dialog region does
+ * not: an `aria-controls` target and a paired exit leg (`usePresence` keeps the
+ * body mounted until the close has run). The panel cannot reach into the form
+ * module to extend its copy, so the shape is mirrored here rather than forked
+ * into a third disclosure style.
+ */
+function FoldSection({ title, summary, hint, children }: {
+  title: string
+  /** One-line echo of what the folded region holds, shown while it is closed. */
+  summary: string
+  /**
+   * The whole line, tooltip only. The row drops whatever does not fit, so what
+   * the summary had to give up — a rule's cron expression, a one-shot's instant
+   * — stays one hover away instead of being lost with the ellipsis.
+   */
+  hint?: string
+  children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const presence = usePresence(open)
+  const panelId = useId()
+  const headerRef = useRef<HTMLButtonElement | null>(null)
+  const fullLine = hint ?? summary
+  // Collapsing a region whose body holds the focus hands the focus back to the
+  // region row instead of dropping it on the document body.
+  const toggle = (): void => {
+    if (open) {
+      const body = panelId === '' ? null : document.getElementById(panelId)
+      if (body !== null && body.contains(document.activeElement)) headerRef.current?.focus()
+    }
+    setOpen(!open)
+  }
+  return (
+    <section className={css.formSection} data-dsh-part="form-section" data-open={open ? 'true' : undefined}>
+      <button
+        ref={headerRef}
+        type="button"
+        className={css.formSectionHeader}
+        aria-expanded={open}
+        aria-controls={panelId}
+        title={fullLine === '' ? undefined : fullLine}
+        onClick={toggle}
+      >
+        <span className={css.formSectionChevron} aria-hidden="true" />
+        <span className={css.formSectionTitle}>{title}</span>
+        {!open && summary !== '' && <span className={css.formSectionSummary}>{summary}</span>}
+      </button>
+      {presence.mounted && (
+        <div className={css.formSectionBody} id={panelId} data-state={presence.phase}>
+          {children}
+        </div>
       )}
-      {execution.verification !== undefined && <VerificationReport verification={execution.verification} />}
-      {execution.sessionId !== undefined && (
-        <button
-          type="button"
-          className={css.linkButton}
-          onClick={() => { onOpen(execution.sessionId as string) }}
-          title={execution.sessionId}
-        >
-          {t('detail.viewSession')}
-          <IconSession size={13} />
-        </button>
-      )}
-      {execution.error !== undefined && execution.error !== '' && (
-        <span className={css.executionError}>{execution.error}</span>
-      )}
-    </li>
+    </section>
   )
 }
 
 /** The execution-target editor: workspace / mode / permission pickers. */
-function ExecutionSettingsSection({ controller, task, pending, executionOptions, teamRunAvailable, goalRunEnabled }: {
+function ExecutionSettingsSection({ controller, task, pending, executionOptions }: {
   controller: BoardController
   task: TaskRecord
   pending: boolean
   /** Picker option sets, owned by the detail overlay's snapshot. */
   executionOptions: ControllerSnapshot['executionOptions']
-  /** Whether this deployment serves the Agent Teams service. */
-  teamRunAvailable: boolean
-  /**
-   * Live GLOBAL native-/goal switch. It only decides whether the card's own
-   * preference takes effect: the option stays operable while it is off, the
-   * stored value is never rewritten by it, and the explanation below says so.
-   */
-  goalRunEnabled: boolean
 }) {
   const options = executionOptions
   const models = options.models ?? []
@@ -112,10 +214,14 @@ function ExecutionSettingsSection({ controller, task, pending, executionOptions,
   const workspaceKnown = workspaceId === '' || options.workspaces.some(item => item.workspaceId === workspaceId)
   const modeKnown = mode === '' || options.presets.some(item => item.id === mode)
   const modelKnown = model === '' || models.some(item => item.id === model)
+  // One line for the closed fold: which switches are on.
+  const advancedOn: string[] = []
+  if (task.reuseSession === true) advancedOn.push(t('detail.settings.summary.reuseSession'))
+  const advancedSummary = advancedOn.length === 0 ? t('detail.settings.summary.none') : advancedOn.join(' · ')
   return (
     <section className={css.detailSection}>
       <h4>{t('detail.executionSettings')}</h4>
-      <p className={css.detailText}>{t('exec.hint')}</p>
+      <p className={css.detailText} title={t('exec.hint')}>{t('exec.hint.short')}</p>
       <label className={css.field}>
         <span className={css.fieldLabel}>{t('new.workspace')}</span>
         <select
@@ -188,7 +294,7 @@ function ExecutionSettingsSection({ controller, task, pending, executionOptions,
           <option value="">{t('exec.model.default')}</option>
           {!modelKnown && <option value={model}>{model}{t('exec.model.unknown')}</option>}
           {models.map(item => (
-            <option key={item.id} value={item.id}>{item.name ?? item.id}</option>
+            <option key={item.id} value={item.id}>{modelDisplayLabel(item)}</option>
           ))}
         </select>
       </label>
@@ -199,50 +305,18 @@ function ExecutionSettingsSection({ controller, task, pending, executionOptions,
         pending={pending}
         onChange={effort => { controller.updateTask(task.id, { reasoningEffort: effort }) }}
       />
-      <label className={css.scheduleToggle}>
-        <input
-          type="checkbox"
-          checked={task.reuseSession === true}
-          disabled={pending}
-          onChange={event => { controller.updateTask(task.id, { reuseSession: event.target.checked }) }}
-        />
-        <span>{t('exec.reuseSession')}</span>
-      </label>
-      <p className={css.detailText}>{t('exec.reuseSessionHint')}</p>
-      <label className={css.scheduleToggle}>
-        <input
-          type="checkbox"
-          checked={task.goalRun === true}
-          // Always operable (only a pending execution locks it): the global
-          // switch decides whether the preference takes effect, never whether
-          // the user may state it, and it never rewrites what is stored here.
-          disabled={pending}
-          onChange={event => { controller.updateTask(task.id, { goalRun: event.target.checked }) }}
-        />
-        <span>{t('exec.goalRun')}</span>
-      </label>
-      <p className={css.detailText}>{t('exec.goalRunHint')}</p>
-      {!goalRunEnabled && <p className={css.detailText}>{t('settings.goalRunGlobalDisabledTaskOption')}</p>}
-      <label className={css.scheduleToggle}>
-        <input
-          type="checkbox"
-          checked={task.skipVerification === true}
-          disabled={pending}
-          onChange={event => { controller.updateTask(task.id, { skipVerification: event.target.checked }) }}
-        />
-        <span>{t('exec.skipVerification')}</span>
-      </label>
-      <p className={css.detailText}>{t('exec.skipVerificationHint')}</p>
-      <label className={css.scheduleToggle}>
-        <input
-          type="checkbox"
-          checked={task.teamRun === true}
-          disabled={pending || !teamRunAvailable}
-          onChange={event => { controller.updateTask(task.id, { teamRun: event.target.checked }) }}
-        />
-        <span>{t('exec.teamRun')}</span>
-      </label>
-      <p className={css.detailText}>{teamRunAvailable ? t('exec.teamRunHint') : t('exec.teamRunUnavailable')}</p>
+      <FoldSection title={t('detail.settings.run')} summary={advancedSummary}>
+        <label className={css.scheduleToggle} title={t('exec.reuseSessionHint')}>
+          <input
+            type="checkbox"
+            checked={task.reuseSession === true}
+            disabled={pending}
+            onChange={event => { controller.updateTask(task.id, { reuseSession: event.target.checked }) }}
+          />
+          <span>{t('exec.reuseSession')}</span>
+        </label>
+        <p className={css.detailMeta}>{t('exec.reuseSessionHint.short')}</p>
+      </FoldSection>
     </section>
   )
 }
@@ -440,10 +514,28 @@ function ScheduleSection({ controller, task, pending }: { controller: BoardContr
   const budget = schedule === undefined ? undefined : budgetLabel(schedule)
   const ended = schedule === undefined ? undefined : endedLabel(schedule)
   const skipped = schedule === undefined ? undefined : skippedLabel(schedule)
+  // One line for the closed fold: whether the rule is armed, what it will do,
+  // and when — or, when it already finished or was skipped, the ledger's own
+  // reason. The editor itself is unchanged inside the fold.
+  const plannedAt = mode === 'once' ? parseZonedInput(atText, effectiveZone) : undefined
+  const planLabel = mode === 'once'
+    ? t('detail.schedule.summary.planOnce', { time: plannedAt === undefined ? '—' : formatHostTimestamp(plannedAt, effectiveZone) })
+    : t('detail.schedule.summary.planCron', { cron: cron.trim() === '' ? '—' : cron.trim() })
+  // The row itself carries only the next instant; the rule that produced it is
+  // the fold's tooltip, so a narrow panel clips the row without losing the rule.
+  const scheduleHint = enabled && ended === undefined
+    ? t('detail.schedule.summary.onFull', { plan: planLabel, next: nextLabel })
+    : undefined
+  const scheduleSummary = ended !== undefined
+    ? t('detail.schedule.ended', { reason: ended })
+    : enabled
+      ? t('detail.schedule.summary.on', { next: nextLabel })
+      : skipped !== undefined
+        ? t('detail.schedule.skipped', { reason: skipped })
+        : t('detail.schedule.summary.off')
 
   return (
-    <section className={css.detailSection}>
-      <h4>{t('detail.schedule')}</h4>
+    <FoldSection title={t('detail.schedule')} summary={scheduleSummary} hint={scheduleHint}>
       <label className={css.scheduleToggle}>
         <input
           type="checkbox"
@@ -570,19 +662,23 @@ function ScheduleSection({ controller, task, pending }: { controller: BoardContr
           {t('detail.schedule.cancel')}
         </button>
       )}
-    </section>
+    </FoldSection>
   )
 }
 
 /**
- * The run hint of one card: how many subtasks a run opens, counting the same
- * members the Host will launch (`joinsCascadeRun` leaves a finished subtask
- * alone), or why it opens none even though the card has subtasks.
+ * The read-only note under the subtask list. A card with unfinished descendants
+ * runs as ONE session — that card's own — which reads the subtasks and hands
+ * them off in dependency order, so the note states what the run does instead of
+ * promising a session per member. It counts the same members the run hands off
+ * (`joinsCascadeRun` leaves a finished subtask alone, and an archived card never
+ * runs at all), and stays a sentence: nothing here is a card field.
  */
-function subtaskRunHint(parentId: string, children: readonly TaskRecord[]): string {
-  const runnable = children.filter(child => joinsCascadeRun(child, parentId))
-  return runnable.length > 0
-    ? t('detail.subtasks.runHint', { count: String(runnable.length) })
+function subtaskDispatchNote(task: TaskRecord, tasks: readonly TaskRecord[], maxSubtaskDepth: number): string {
+  const pending = descendantTasks(tasks, task.id, maxSubtaskDepth)
+    .filter(descendant => descendant.archivedAt === undefined && joinsCascadeRun(descendant, task.id))
+  return pending.length > 0
+    ? t('detail.subtasks.runHint', { count: String(pending.length) })
     : t('detail.subtasks.runHintSettled')
 }
 
@@ -656,7 +752,7 @@ function SubtaskSection({ controller, task, pending, archived, snapshot }: {
           </ul>
         )}
       {children.length > 0 && (
-        <p className={css.detailText}>{subtaskRunHint(task.id, children)}</p>
+        <p className={css.detailText}>{subtaskDispatchNote(task, tasks, limit)}</p>
       )}
       {!archived && (canAddChild
         ? (controller.isHostBacked()
@@ -716,6 +812,7 @@ export function TaskDetail({ controller, task, phase = 'open' }: { controller: B
   const timeZone = snapshot.host?.scheduler.timeZone
   const permissionPending = requiresPermissionConfirmation(current, snapshot.host?.sessionDefaultPermission)
   const subtaskChildren = directSubtasks(snapshot.tasks, current.id)
+  const subtaskDepthLimit = snapshot.host?.maxSubtaskDepth ?? DEFAULT_SUBTASK_DEPTH
   const dialog = useDialog<HTMLDivElement>(() => { controller.closeTask() }, phase)
   // One presence per nested overlay: the detail view sits under up to four of
   // them, and each has to run its own exit leg instead of the surface being
@@ -727,6 +824,37 @@ export function TaskDetail({ controller, task, phase = 'open' }: { controller: B
   const editPresence = usePresence(editOpen)
   const tagsPresence = usePresence(tagsOpen)
   const duplicatePresence = usePresence(duplicateOpen)
+  // The closed history echoes its own ledger: how many runs, and what the latest
+  // one was and when — the panel then never repeats that per row.
+  const latestExecution = current.executions[current.executions.length - 1]
+  const historySummary = latestExecution === undefined
+    ? t('detail.noExecution')
+    : t('detail.execution.summary', {
+      count: String(current.executions.length),
+      time: formatTime(latestExecution.endedAt ?? latestExecution.startedAt, timeZone),
+      result: latestExecution.result === undefined
+        ? t('detail.result.running')
+        : t(EXECUTION_RESULT_KEY[latestExecution.result]),
+    })
+  // Secondary actions leave the footer so it holds exactly three controls on
+  // one primary-to-destructive track; they stay one press away in the header.
+  const headerActions: ActionMenuItem[] = []
+  if (!archived) {
+    headerActions.push({
+      key: 'duplicate',
+      label: canEditTaskContent(current) ? t('detail.duplicate') : t('detail.duplicateAndEdit'),
+      disabled: pending,
+      onSelect: () => { setShowDuplicate(true) },
+    })
+    if (current.status === 'done' || current.status === 'failed') {
+      headerActions.push({
+        key: 'archive',
+        label: t('detail.archive'),
+        disabled: pending,
+        onSelect: () => { controller.archiveTask(current.id) },
+      })
+    }
+  }
 
   return (
     <div className={css.modalBackdrop} data-state={phase} onMouseDown={dialog.onMouseDown}>
@@ -736,6 +864,9 @@ export function TaskDetail({ controller, task, phase = 'open' }: { controller: B
           <span className={css.statusBadge} data-status={archived ? 'archived' : current.status}>
             {archived ? t('board.archive') : t(STATUS_KEY[current.status])}
           </span>
+          {headerActions.length > 0 && (
+            <ActionMenu label={t('detail.more')} items={headerActions} disabled={pending} />
+          )}
           <button
             type="button"
             className={css.iconButton}
@@ -756,139 +887,171 @@ export function TaskDetail({ controller, task, phase = 'open' }: { controller: B
               </button>
             </div>
           )}
-          <section className={css.detailSection}>
-            <h4>{t('detail.description')}</h4>
-            <ClampedMarkdown source={current.description !== '' ? current.description : '—'} />
-          </section>
 
-          <SubtaskSection controller={controller} task={current} pending={pending} archived={archived} snapshot={snapshot} />
+          {/* Two columns on a wide panel: what the card says on the left, what
+              the board does with it on the right. Both columns open on the same
+              baseline and share the 8px spacing rhythm; under 1024px the grid
+              collapses to the single reading column. */}
+          <div className={css.detailColumns} data-detail-layout="columns">
+            <div className={css.detailColumn} data-detail-column="content">
+              <section className={css.detailSection}>
+                <h4>{t('detail.description')}</h4>
+                <ClampedMarkdown source={current.description !== '' ? current.description : '—'} />
+              </section>
 
-          {current.tags !== undefined && current.tags.length > 0 && (
-            <section className={css.detailSection} data-dsh-part="tags">
-              <h4>{t('new.tags')}</h4>
-              <div className={css.cardTags}>
-                {current.tags.map(tag => (
-                  <span
-                    key={tag.name}
-                    className={css.cardTag}
-                    data-tag-tone={tagTone(tag.name)}
-                    data-dsh-part="tag-badge"
-                    data-tag-hint={tag.promptPrefix === undefined ? undefined : tag.promptPrefix}
-                    title={tag.promptPrefix === undefined ? tag.name : tag.promptPrefix}
-                  >
-                    {tag.name}
-                  </span>
-                ))}
-              </div>
-            </section>
-          )}
+              <section className={css.detailSection}>
+                <h4>{t('detail.prompt')}</h4>
+                <ClampedMarkdown source={current.prompt !== '' ? current.prompt : current.title} />
+              </section>
 
-          {current.freeze !== undefined && (
-            <section className={css.detailSection} data-dsh-part="freeze">
-              <h4>{t('detail.freeze')}</h4>
-              {current.freeze.redacted === true && <p className={css.formError}>{t('detail.freeze.redacted')}</p>}
-              <p className={css.detailText}><strong>{t('detail.freeze.goal')}</strong></p>
-              <pre className={css.promptBlock}>{current.freeze.goal}</pre>
-              <p className={css.detailText}><strong>{t('detail.freeze.progress')}</strong></p>
-              <pre className={css.promptBlock}>{current.freeze.progress}</pre>
-              <p className={css.detailText}><strong>{t('detail.freeze.next')}</strong></p>
-              <pre className={css.promptBlock}>{current.freeze.next}</pre>
-              <p className={css.detailMeta}>{t('detail.freeze.frozenAt', { time: formatHostTimestamp(current.freeze.frozenAt, timeZone) })}</p>
-              {current.freeze.frozenBy !== undefined && (
-                <p className={css.detailMeta}>{t('detail.freeze.frozenBy', { session: current.freeze.frozenBy })}</p>
+              {current.tags !== undefined && current.tags.length > 0 && (
+                <section className={css.detailSection} data-dsh-part="tags">
+                  <h4>{t('new.tags')}</h4>
+                  <div className={css.cardTags}>
+                    {current.tags.map(tag => (
+                      <span
+                        key={tag.name}
+                        className={css.cardTag}
+                        data-tag-tone={tagTone(tag.name)}
+                        data-dsh-part="tag-badge"
+                        data-tag-hint={tag.promptPrefix === undefined ? undefined : tag.promptPrefix}
+                        title={tag.promptPrefix === undefined ? tag.name : tag.promptPrefix}
+                      >
+                        {tag.name}
+                      </span>
+                    ))}
+                  </div>
+                </section>
               )}
-            </section>
-          )}
 
-          {current.handover !== undefined && (
-            <section className={css.detailSection} data-dsh-part="handover">
-              <h4>{t('detail.handover')}</h4>
-              <p className={css.detailText}>
-                {t('new.workspace')}: {current.handover.workspaceId ?? t('exec.workspace.recent')}
-                {' · '}{t('new.agentPreset')}: {current.handover.mode ?? t('exec.mode.inherit')}
-                {' · '}{t('new.permission')}: {current.handover.permission === undefined ? t('exec.permission.default') : t(`exec.permission.${current.handover.permission}` as TaskBoardKey)}
-              </p>
-              <p className={css.detailText}><strong>{t('detail.handover.references')}</strong></p>
-              <ul className={css.executionList}>
-                {current.handover.references.map((reference, index) => (
-                  // References are free text from the freeze block, so the same
-                  // string can appear twice; the index keeps the key unique (#1492).
-                  <li key={`${reference}-${index}`} className={css.executionRow}><code>{reference}</code></li>
-                ))}
-              </ul>
-              <p className={css.detailMeta}>{t('detail.handover.bundledAt', { time: formatHostTimestamp(current.handover.bundledAt, timeZone) })}</p>
-            </section>
-          )}
+              {current.attachments !== undefined && current.attachments.length > 0 && (
+                <section className={css.detailSection}>
+                  <h4>{t('detail.attachments')}</h4>
+                  <ul className={css.attachmentList}>
+                    {current.attachments.map(attachment => (
+                      <li className={css.attachmentRow} key={attachment.attachmentId}>
+                        {attachment.kind === 'image'
+                          ? <img className={css.attachmentThumb} src={attachmentImageUrl(attachment.attachmentId)} alt={attachment.name} />
+                          : null}
+                        <span className={css.attachmentName}>
+                          {attachment.name}
+                          <span className={css.attachmentMeta}>
+                            {' '}
+                            {formatAttachmentBytes(attachment.bytes)}
+                            {attachment.kind === 'image' && attachment.width !== undefined && attachment.height !== undefined
+                              ? ` · ${attachment.width}×${attachment.height}`
+                              : ''}
+                          </span>
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className={css.detailMeta}>{t('detail.attachments.removeHint')}</p>
+                </section>
+              )}
 
-          {permissionPending && (
-            <section className={css.detailSection} data-dsh-part="permission-gate">
-              <p className={css.formError}>{t('detail.permissionPending', { permission: t(`exec.permission.${current.handover?.permission ?? current.permission}` as TaskBoardKey) })}</p>
-              <button type="button" className={css.primaryButton} disabled={pending} onClick={() => { void controller.confirmPermission(current.id) }}>
-                {t('detail.permissionConfirm')}
-              </button>
-            </section>
-          )}
-          {current.permissionConfirmedAt !== undefined && (
-            <p className={css.detailMeta}>{t('detail.permissionConfirmed', { time: formatHostTimestamp(current.permissionConfirmedAt, timeZone) })}</p>
-          )}
+              <SubtaskSection controller={controller} task={current} pending={pending} archived={archived} snapshot={snapshot} />
 
-          {seats.detailSection({ task: current, dispatch })}
+              {current.freeze !== undefined && (
+                <section className={css.detailSection} data-dsh-part="freeze">
+                  <h4>{t('detail.freeze')}</h4>
+                  {current.freeze.redacted === true && <p className={css.formError}>{t('detail.freeze.redacted')}</p>}
+                  <p className={css.detailText}><strong>{t('detail.freeze.goal')}</strong></p>
+                  <pre className={css.promptBlock}>{current.freeze.goal}</pre>
+                  <p className={css.detailText}><strong>{t('detail.freeze.progress')}</strong></p>
+                  <pre className={css.promptBlock}>{current.freeze.progress}</pre>
+                  <p className={css.detailText}><strong>{t('detail.freeze.next')}</strong></p>
+                  <pre className={css.promptBlock}>{current.freeze.next}</pre>
+                  <p className={css.detailMeta}>{t('detail.freeze.frozenAt', { time: formatHostTimestamp(current.freeze.frozenAt, timeZone) })}</p>
+                  {current.freeze.frozenBy !== undefined && (
+                    <p className={css.detailMeta}>{t('detail.freeze.frozenBy', { session: current.freeze.frozenBy })}</p>
+                  )}
+                </section>
+              )}
 
-          <section className={css.detailSection}>
-            <h4>{t('detail.prompt')}</h4>
-            <ClampedMarkdown source={current.prompt !== '' ? current.prompt : current.title} />
-          </section>
+              {current.handover !== undefined && (
+                <section className={css.detailSection} data-dsh-part="handover">
+                  <h4>{t('detail.handover')}</h4>
+                  <p className={css.detailText}>
+                    {t('new.workspace')}: {current.handover.workspaceId ?? t('exec.workspace.recent')}
+                    {' · '}{t('new.agentPreset')}: {current.handover.mode ?? t('exec.mode.inherit')}
+                    {' · '}{t('new.permission')}: {current.handover.permission === undefined ? t('exec.permission.default') : t(`exec.permission.${current.handover.permission}` as TaskBoardKey)}
+                  </p>
+                  <p className={css.detailText}><strong>{t('detail.handover.references')}</strong></p>
+                  <ul className={css.referenceList}>
+                    {current.handover.references.map((reference, index) => (
+                      // References are free text from the freeze block, so the same
+                      // string can appear twice; the index keeps the key unique (#1492).
+                      <li key={`${reference}-${index}`} className={css.referenceRow}><code>{reference}</code></li>
+                    ))}
+                  </ul>
+                  <p className={css.detailMeta}>{t('detail.handover.bundledAt', { time: formatHostTimestamp(current.handover.bundledAt, timeZone) })}</p>
+                </section>
+              )}
 
-          {!archived && (
-            <>
-              <ExecutionSettingsSection
-                controller={controller}
-                task={current}
-                pending={pending}
-                executionOptions={snapshot.executionOptions}
-                teamRunAvailable={snapshot.host?.teamRunAvailable === true}
-                goalRunEnabled={snapshot.host?.goalRunEnabled === true}
-              />
-              <ScheduleSection controller={controller} task={current} pending={pending} />
-            </>
-          )}
+              {seats.detailSection({ task: current, dispatch })}
+            </div>
 
-          <section className={css.detailSection}>
-            <h4>{t('detail.execution')}</h4>
-            {current.executions.length === 0 ? (
-              <p className={css.detailText}>{t('detail.noExecution')}</p>
-            ) : (
-              <ul className={css.executionList}>
-                {[...current.executions].reverse().map(execution => (
-                  <ExecutionRow
-                    key={execution.id}
-                    execution={execution}
-                    timeZone={timeZone}
-                    onOpen={sessionId => { controller.openSession(sessionId) }}
-                  />
-                ))}
-              </ul>
-            )}
-          </section>
-
-          {!archived && (
-            <section className={css.detailSection}>
-              <h4>{t('board.status')}</h4>
-              <div className={css.moveRow}>
-                {MANUAL_STATUSES.map(status => (
-                  <button
-                    key={status}
-                    type="button"
-                    className={css.ghostButton}
-                    disabled={pending || !canMoveTask(current, status)}
-                    onClick={() => { controller.moveTask(current.id, status) }}
-                  >
-                    {t(`status.move.${status}` as TaskBoardKey)}
+            <div className={css.detailColumn} data-detail-column="execution">
+              {permissionPending && (
+                <section className={css.detailSection} data-dsh-part="permission-gate">
+                  <p className={css.formError}>{t('detail.permissionPending', { permission: t(`exec.permission.${current.handover?.permission ?? current.permission}` as TaskBoardKey) })}</p>
+                  <button type="button" className={css.primaryButton} disabled={pending} onClick={() => { void controller.confirmPermission(current.id) }}>
+                    {t('detail.permissionConfirm')}
                   </button>
-                ))}
+                </section>
+              )}
+              {current.permissionConfirmedAt !== undefined && (
+                <p className={css.detailMeta}>{t('detail.permissionConfirmed', { time: formatHostTimestamp(current.permissionConfirmedAt, timeZone) })}</p>
+              )}
+
+              {/* The three folds read as one list. The settings fold closes the
+                  section above it, so the group's 8px rhythm governs both the
+                  gap it trails and the gap before the history fold, while the
+                  blocks around the group keep the panel's 16px rhythm. */}
+              <div className={css.detailFolds}>
+                {!archived && (
+                  <>
+                    <ExecutionSettingsSection
+                      controller={controller}
+                      task={current}
+                      pending={pending}
+                      executionOptions={snapshot.executionOptions}
+                    />
+                    <ScheduleSection controller={controller} task={current} pending={pending} />
+                  </>
+                )}
+
+                <FoldSection title={t('detail.execution')} summary={historySummary}>
+                  {current.executions.length === 0 ? (
+                    <p className={css.detailText}>{t('detail.noExecution')}</p>
+                  ) : (
+                    <ExecutionLog
+                      executions={current.executions}
+                      timeZone={timeZone}
+                      onOpenSession={sessionId => { controller.openSession(sessionId) }}
+                    />
+                  )}
+                </FoldSection>
               </div>
-            </section>
-          )}
+
+              {!archived && (
+                <section className={css.detailSection}>
+                  <h4>{t('board.status')}</h4>
+                  <ActionMenu
+                    label={t('detail.moveTo')}
+                    disabled={pending}
+                    items={MANUAL_STATUSES.map(status => ({
+                      key: status,
+                      label: t(`status.move.${status}` as TaskBoardKey),
+                      disabled: !canMoveTask(current, status),
+                      onSelect: () => { controller.moveTask(current.id, status) },
+                    }))}
+                  />
+                </section>
+              )}
+            </div>
+          </div>
         </div>
 
         <footer className={css.detailFooter}>
@@ -916,21 +1079,10 @@ export function TaskDetail({ controller, task, phase = 'open' }: { controller: B
           {!archived && (
             <button
               type="button"
-              className={css.ghostButton}
-              disabled={pending}
-              onClick={() => { setShowDuplicate(true) }}
-              title={canEditTaskContent(current) ? t('detail.duplicate') : t('detail.duplicateAndEdit')}
-            >
-              {canEditTaskContent(current) ? t('detail.duplicate') : t('detail.duplicateAndEdit')}
-            </button>
-          )}
-          {!archived && (
-            <button
-              type="button"
               className={css.primaryButton}
               disabled={busy || pending}
               title={subtaskChildren.length > 0
-                ? subtaskRunHint(current.id, subtaskChildren)
+                ? subtaskDispatchNote(current, snapshot.tasks, subtaskDepthLimit)
                 : undefined}
               onClick={() => {
                 void controller.rerunTask(current.id).then(() => {
@@ -941,7 +1093,7 @@ export function TaskDetail({ controller, task, phase = 'open' }: { controller: B
               {current.executions.length === 0 ? t('detail.run') : t('detail.rerun')}
             </button>
           )}
-          {archived ? (
+          {archived && (
             <button
               type="button"
               className={css.primaryButton}
@@ -952,20 +1104,11 @@ export function TaskDetail({ controller, task, phase = 'open' }: { controller: B
             >
               {t('detail.restore')}
             </button>
-          ) : (
-            (current.status === 'done' || current.status === 'failed') && (
-              <button
-                type="button"
-                className={css.ghostButton}
-                disabled={pending}
-                onClick={() => {
-                  controller.archiveTask(current.id)
-                }}
-              >
-                {t('detail.archive')}
-              </button>
-            )
           )}
+          <span className={`${css.detailMeta} ${css.detailStamp}`}>
+            {t('board.created')} {formatTime(current.createdAt, timeZone)}
+            {archived && ` · ${t('detail.archivedAt', { time: formatTime(current.archivedAt!, timeZone) })}`}
+          </span>
           <button
             type="button"
             className={css.dangerButton}
@@ -974,10 +1117,6 @@ export function TaskDetail({ controller, task, phase = 'open' }: { controller: B
           >
             {t('detail.delete')}
           </button>
-          <span className={css.detailMeta}>
-            {t('board.created')} {formatTime(current.createdAt, timeZone)}
-            {archived && ` · ${t('detail.archivedAt', { time: formatTime(current.archivedAt!, timeZone) })}`}
-          </span>
         </footer>
       </div>
 

@@ -1,7 +1,7 @@
 {
   "name": "@linxin666/dsh-client-ui-task-board",
-  "description": "English-localized host-authoritative task board for DeepSeek Harness, retaining local routing, admission and spend safeguards.",
-  "version": "0.4.8-english.20261025",
+  "description": "Host-authoritative task board for the DSH Web GUI with real session execution, Host cron scheduling, and optional cross-platform idle-sleep protection; mounted without DSH source changes.",
+  "version": "0.4.18-english.20261114.1",
   "icon": "icon.svg",
   "type": "module",
   "main": "lib/index.js",
@@ -16,11 +16,13 @@
       "default": "./lib/client.js"
     },
     "./src/*": "./src/*",
+    "./locale/en.json": "./locale/en.json",
+    "./locale/zh.json": "./locale/zh.json",
     "./package.json": "./package.json"
   },
   "dsh": {
     "engines": {
-      "dsh": ">=0.2.1-rc.2"
+      "dsh": ">=0.2.2-rc.2"
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
@@ -40,37 +42,38 @@
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.2.1-rc.2",
+    "@deepseek-ai/dsh": ">=0.2.2-rc.2",
     "react": "^18.2.0"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.5",
+    "@deepseek-ai/schemastery": "^3.19.0",
     "marked": "^18.0.14"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "^4.0.5",
-    "@deepseek-ai/dsh-agent": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-agent-preset-registry": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-api-gateway": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-api-remotes": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-api-session-controller": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-api-workspace-controller": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-connection": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-locale": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-store": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-layout": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-renderer": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-settings": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-sidebar": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-slots": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-client-ui-workspace": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-commands": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-host-webserver": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-settings": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-system-prompt": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-tools": "^0.2.1-rc.2",
-    "@deepseek-ai/dsh-workspace": "^0.2.1-rc.2",
+    "@deepseek-ai/cordis": "^4.1.0",
+    "@deepseek-ai/dsh-agent": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-agent-preset-registry": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-attachment": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-api-gateway": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-api-remotes": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-api-session-controller": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-api-workspace-controller": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-connection": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-locale": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-store": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-ui-layout": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-ui-renderer": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-ui-settings": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-ui-sidebar": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-client-ui-workspace": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-commands": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-host-webserver": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-llm": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-settings": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-system-prompt": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-tools": "^0.2.2-rc.2",
+    "@deepseek-ai/dsh-workspace": "^0.2.2-rc.2",
     "@types/node": "^22.20.0",
     "@types/react": "~18.3.1",
     "@types/react-dom": "^18.3.5",
@@ -89,7 +92,8 @@
     "lib/**/*.d.ts.map",
     "src",
     "cordis.patch.yml",
-    "icon.svg"
+    "icon.svg",
+    "locale"
   ],
   "license": "Apache-2.0",
   "repository": {

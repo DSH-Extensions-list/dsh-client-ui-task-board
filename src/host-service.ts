@@ -6,47 +6,25 @@ import { DEFAULT_SESSION_POLL_SECONDS, normalizeSessionPollSeconds, sessionPollM
 import { reusableSessionId } from './core/session-reuse.ts'
 import { LaunchAdmissionQueue, type QueuedLaunch } from './host/launch-admission.ts'
 import { HostTaskLedger, type OpenedRun, type OpenExecutionReference } from './host-ledger.ts'
-import { HostExecutionRunner, SessionLaunchError, promptText, type GatewayPeer, type SessionCommandDispatcher, type SessionSummary, type TaskBoardWorkspaceRegistry } from './host-runner.ts'
-import { teammateName } from './core/subtask.ts'
+import { HostExecutionRunner, SessionLaunchError, type GatewayPeer, type SessionCommandDispatcher, type SessionSummary, type TaskBoardWorkspaceRegistry } from './host-runner.ts'
+import { LIANGSHEN_PRESET_ID } from './core/subtask.ts'
 import { workspaceOwningSession } from './core/workspace-target.ts'
 import { PowerInhibitor } from './power-inhibitor.ts'
 import { TASK_BOARD_SCHEMA_VERSION, type TaskBoardAction, type TaskBoardEventPayload, type TaskBoardSnapshot } from './protocol.ts'
+import { projectSnapshotForWire } from './core/wire-projection.ts'
 import type { CardDefaults } from './core/card-defaults.ts'
 import { TaskBoardExtensionRegistry } from './host/extension-registry.ts'
 import type { TaskBoardExtension } from './core/extension.ts'
 import { isTaskPermission, normalizeTargetId, type ExecutionOutcome, type ExecutionSummary, type ScheduleMode, type TaskRecord, type TaskStatus } from './core/tasks.ts'
-import { passedAttempt, resolveContract, verificationNeverInvoked, verificationOnlyInvalid, verificationRequired, withAcceptanceDetailCleared, type ExecutionVerification, type ModelCatalogView, type VerificationContract, type VerificationSettings } from './core/verification.ts'
+import type { ModelCatalogView } from './core/model-catalog.ts'
 import type { TaskPermission } from './core/handover.ts'
-
-/** One teammate the Host asks the Agent Teams service to spawn for a team run. */
-export interface TeamSpawnInput {
-  /** Session id of the run's Team Lead (the root task's execution session). */
-  leadSessionId: string
-  /** Immutable lower-kebab-case teammate name, unique inside the Team. */
-  name: string
-  /** Short description of the delegated responsibility. */
-  description: string
-  /** The subtask's execution prompt. */
-  prompt: string
-}
-
-/** Result of one teammate spawn attempt. */
-export interface TeamSpawnResult {
-  /** The teammate's session id when it reached the active edge. */
-  sessionId?: string
-  /** Why the spawn failed: a thrown call, or a member that settled as failed. */
-  error?: string
-}
-
-/**
- * The Agent Teams capability the Host needs for team-mode runs. The plugin
- * builds it from the optional `agentTeams` service; it is absent when this
- * deployment does not serve that service, in which case a team run is refused
- * instead of silently degrading into a plain cascade.
- */
-export interface TaskBoardTeamDispatcher {
-  spawn(input: TeamSpawnInput): Promise<TeamSpawnResult>
-}
+import type { TaskAttachment } from './core/attachment.ts'
+import {
+  publishedAttachmentLimits,
+  verifyAttachments,
+  type ModelInfoResolver,
+  type TaskBoardAttachmentStore,
+} from './host/attachments.ts'
 
 /** Ceiling for the roster-poll failure backoff: a broken session tree is retried at most once a minute. */
 const POLL_FAILURE_MAX_BACKOFF_MS = 60_000
@@ -79,53 +57,33 @@ const UNREADABLE_SETTLE_POLLS = 24
 const ABANDONED_LAUNCH_REASON = 'host stopped before this execution started'
 
 /**
- * The acceptance contract one run group freezes, read once for the whole group.
- *
- * The board freezes an execution's acceptance contract BEFORE its session is
- * prompted. Admission delays the launch, so reading these per execution would
- * let a settings edit made while later members wait reach some members of one
- * run and not others. Reading them once per run group — at the group's first
- * admission, which is its root's — keeps the whole group on one contract and
- * still freezes it before any member's session is prompted.
+ * Why a rework could not launch: it redoes work in the card's own
+ * conversation, so a session the Host cannot continue means there is nothing to
+ * send the reviewer's instructions into. Starting a fresh conversation instead
+ * would hand those instructions to an agent that never saw the work.
  */
-interface FrozenRunContract {
-  settings: VerificationSettings
-  /** The GLOBAL native-/goal switch, resolved exactly once for the run group. */
-  globalGoalEnabled: boolean
-  /** The host model catalog the group's contracts resolve their route from. */
+const REWORK_SESSION_REASON = 'rework: the card\'s previous execution session is not present and idle in the host session roster, so there is no conversation to send the rework instructions into'
+
+/**
+ * The host model catalog one run group freezes, read once for the whole group.
+ *
+ * The catalog decides whether a card's pinned reasoning level may be sent, and
+ * it is read BEFORE the session is prompted. Admission delays the launch, so
+ * reading it per execution would let a catalog change made while later members
+ * wait reach some members of one run and not others. Reading it once per run
+ * group — at the group's first admission, which is its root's — keeps the whole
+ * group on one catalog and still freezes it before any member is prompted.
+ */
+interface FrozenRunCatalog {
+  /** The host model catalog the group's routes and reasoning levels resolve against. */
   catalog: ModelCatalogView | undefined
 }
 
-/** Reads (or returns the already-read) contract of one run group. */
-type RunContractFreezer = () => Promise<FrozenRunContract>
+/** Reads (or returns the already-read) catalog of one run group. */
+type RunCatalogFreezer = () => Promise<FrozenRunCatalog>
 
 /**
- * Why an enforced goal execution settled failed while its acceptance DID run:
- * attempts were recorded and none of them passed. The judge answered about the
- * work and the work did not pass.
- */
-export const NO_MATCHING_PASS_VERIFICATION_REASON = 'Goal acceptance: this execution has no matching acceptance pass record (acceptance did not run, did not pass, or belongs to another execution); the run is failed as unverified.'
-/**
- * Why an enforced goal execution settled failed with ZERO acceptance records:
- * the gate was never opened, so the judge never ran and nothing was ever judged
- * (issue #1837). The root cause is a session that declared completion in prose
- * instead of calling `update_goal(action: complete)` — a tool-adherence problem,
- * NOT a quality verdict on the delivery — so this reason says so and keeps the
- * two investigation directions apart.
- */
-export const NEVER_INVOKED_VERIFICATION_REASON = 'Goal acceptance was not triggered: this execution has no acceptance record because it never called update_goal(action: complete). A statement of completion in chat does not trigger acceptance. This is not a quality rejection: the judge never evaluated the delivery.'
-/**
- * Why an enforced goal execution settled failed while its ONLY acceptance
- * records are INVALID: the judge answered but could not locate its own
- * rejection, so the board stopped calling it. This is NOT an evidence-backed
- * quality veto — the requirement is explicit that such a run must not be
- * described as one — but the execution still has no matching pass, so it ends
- * for lack of one, and the reason names that precisely.
- */
-export const INVALID_ONLY_VERIFICATION_REASON = 'Goal acceptance is invalid: the judge produced no rejection tied to the task requirements and locatable evidence from this run. The board stopped calling the judge. This is not an evidence-backed quality rejection; acceptance itself was unusable, and the run ended without a matching pass. Check the acceptance environment and evidence visibility, or clear invalid records with task_board_manage(action=reset-verification) and complete the goal again.'
-
-/**
- * Provenance of one cron-triggered cascade: when the rule fired and the zone
+ * Provenance of one cron-triggered run: when the rule fired and the zone
  * its wall clock was read in. Passed into every launched prompt of that run so
  * a scheduled job knows its own clock rather than inferring one.
  */
@@ -148,7 +106,7 @@ export interface ScheduledRunContext {
  * an enabled rule (the new-task dialog and the one-time browser import),
  * `set-schedule` edits one, and `delete`/`archive` drop one. `update` is
  * deliberately absent — the update patch cannot carry a schedule — and neither
- * can the run, move, lineage, permission, verification or label actions.
+ * can the run, move, lineage, permission or label actions.
  */
 const SCHEDULE_WRITE_ACTIONS: ReadonlySet<TaskBoardAction['kind']> = new Set(['create', 'import', 'set-schedule', 'delete', 'archive'])
 
@@ -219,11 +177,11 @@ const ACTION_KINDS: Readonly<Record<TaskBoardAction['kind'], true>> = {
   archive: true,
   restore: true,
   settle: true,
-  'reset-verification': true,
   'record-external-outcome': true,
   'set-schedule': true,
   run: true,
   rerun: true,
+  rework: true,
   'confirm-permission': true,
   'set-parent': true,
   'rename-tag': true,
@@ -231,10 +189,24 @@ const ACTION_KINDS: Readonly<Record<TaskBoardAction['kind'], true>> = {
   'extension-action': true,
 }
 
+/**
+ * The attachments an action carries, or undefined when it carries none.
+ *
+ * Only a create and an update can carry attachments: an import refuses them
+ * outright, and every other action kind has no attachment surface at all.
+ */
+function attachmentsOfAction(action: Exclude<TaskBoardAction, { kind: 'extension-action' }>): TaskAttachment[] | undefined {
+  if (action.kind === 'create') return action.input.attachments
+  if (action.kind === 'update') return action.patch.attachments ?? undefined
+  return undefined
+}
+
 export class TaskBoardHostService {
   readonly ledger: HostTaskLedger
   readonly runner: HostExecutionRunner
   readonly power: PowerInhibitor
+  /** The official attachment storage, read live so a late mount is honoured. */
+  private readonly attachmentStore: () => TaskBoardAttachmentStore | undefined
   private readonly listeners = new Set<() => void>()
   /** The one recurring timer: the session-roster poll. */
   private pollTimer: (() => void) | undefined
@@ -264,12 +236,9 @@ export class TaskBoardHostService {
    */
   private readonly unreadablePolls = new Map<string, number>()
   private preventIdleSleep = false
-  private readonly verificationSettings: () => VerificationSettings
-  private readonly verificationCatalog: () => Promise<ModelCatalogView | undefined>
-  private readonly team: TaskBoardTeamDispatcher | undefined
+  /** Live reader of the host model catalog; frozen per run group. */
+  private readonly modelCatalog: () => Promise<ModelCatalogView | undefined>
   private readonly timers: HostTimerFace
-  /** Live reader of the global native-/goal switch; frozen per execution. */
-  private readonly goalRunEnabled: () => boolean
   /** Live reader of the deployment's new-card defaults (published and applied per create). */
   private readonly cardDefaults: () => CardDefaults
   /**
@@ -322,24 +291,14 @@ export class TaskBoardHostService {
      * without remounting the row. Absent means the deployment configures none.
      */
     cardDefaults?: () => CardDefaults
-    team?: TaskBoardTeamDispatcher
     timers?: HostTimerFace
     /**
-     * Live GLOBAL native /goal switch (a volatile config read). Read ONCE per
-     * execution, at launch, and carried by value from then on: a settings edit
-     * made while a run is in flight must not arm, disarm or otherwise change the
-     * goal/acceptance contract of that run. Absent means OFF, which is the
-     * default for every deployment that never configured it.
+     * The host model catalog the card routes and reasoning levels resolve
+     * against, read live so a deployment that mounts the model service after the
+     * board still gains it. Absent means "no capability evidence": a pinned
+     * effort is then not sent at all.
      */
-    goalRunEnabled?: () => boolean
-    /**
-     * Live acceptance settings (volatile config reads). Absent keeps goal
-     * acceptance OFF for every execution this service opens, which is what a
-     * programmatic mount without the settings domain gets.
-     */
-    verificationSettings?: () => VerificationSettings
-    /** The host model catalog the acceptance contract resolves its route from. */
-    verificationCatalog?: () => Promise<ModelCatalogView | undefined>
+    modelCatalog?: () => Promise<ModelCatalogView | undefined>
     /**
      * Live admission width for run launches: the number of launches (one
      * session creation and its prompt each) that may be in flight at once. Read
@@ -359,6 +318,26 @@ export class TaskBoardHostService {
      * no readable usage ledger. Defaults to the family usage ledger reader.
      */
     spendUsedToday?: (now: number) => number | undefined
+    /**
+     * The official attachment storage, read at request time. Absent means the
+     * deployment stores no attachments: every attachment action is then
+     * refused and the board publishes no attachment limits.
+     */
+    attachments?: () => TaskBoardAttachmentStore | undefined
+    /**
+     * The model-info reader the image preflight uses. Absent means the
+     * deployment serves no model information, and a route whose modalities are
+     * unknown is allowed.
+     */
+    modelInfo?: () => ModelInfoResolver | undefined
+    /**
+     * Whether this deployment runs the legacy Agent Teams runtime. Read at
+     * launch, only for a run the board is about to force under the dispatcher
+     * preset: such a deployment cannot orchestrate, so the run fails closed on
+     * the card instead of deadlocking in a session nobody answers (issue #2031).
+     * Absent means "not proven legacy", which keeps the force exactly as it is.
+     */
+    legacyAgentTeams?: () => boolean
   } = {}) {
     this.ledger = options.ledger ?? new HostTaskLedger(undefined, undefined, {
       sessionDefaultPermission: options.sessionDefaultPermission,
@@ -367,25 +346,36 @@ export class TaskBoardHostService {
       spendBudgetTokens: options.spendBudgetTokens,
       spendUsedToday: options.spendUsedToday,
     })
-    this.runner = new HostExecutionRunner(gateway, options.commandDispatcher, options.workspaceRegistry, undefined, options.ownerPeer)
+    this.attachmentStore = options.attachments ?? (() => undefined)
+    this.runner = new HostExecutionRunner(gateway, options.commandDispatcher, options.workspaceRegistry, undefined, options.ownerPeer, {
+      attachments: this.attachmentStore,
+      llm: options.modelInfo,
+      ...(options.legacyAgentTeams === undefined ? {} : { legacyAgentTeams: options.legacyAgentTeams }),
+    })
     this.workspaceRegistry = options.workspaceRegistry
-    this.team = options.team
     this.timers = options.timers ?? PROCESS_TIMERS
     this.power = options.power ?? new PowerInhibitor()
     this.now = options.now ?? Date.now
-    this.goalRunEnabled = options.goalRunEnabled ?? (() => false)
     this.cardDefaults = options.cardDefaults ?? (() => ({}))
     this.runLaunchWidth = options.runLaunchWidth ?? (() => DEFAULT_RUN_LAUNCH_WIDTH)
     this.spendBudgetTokens = options.spendBudgetTokens ?? (() => DEFAULT_SPEND_BUDGET_TOKENS)
     this.spendUsedToday = options.spendUsedToday ?? (now => usedTokensToday(now))
     this.launches = new LaunchAdmissionQueue(() => normalizeRunLaunchWidth(this.runLaunchWidth()))
-    this.verificationSettings = options.verificationSettings ?? (() => ({ enabled: false, model: '', reasoningEffort: '' }))
-    this.verificationCatalog = options.verificationCatalog ?? (async () => undefined)
+    this.modelCatalog = options.modelCatalog ?? (async () => undefined)
     this.extensions = new TaskBoardExtensionRegistry({
       ledger: this.ledger,
       // Capability writes go through the board's own action path, so every
       // board gate (content freeze, running lock, permission gate) still holds.
       apply: (action, initiator) => this.applyBoardAction(crypto.randomUUID(), action, initiator),
+      // Delivery into a run the board already owns is the runner's session wire
+      // call, never a second execution path.
+      followUp: (sessionId, text) => this.runner.followUp(sessionId, text),
+      // A rework is a run request like any other: it opens its execution through
+      // the same action path, so the running lock, the permission confirmation,
+      // the acceptance contract and the spend cap all apply to it.
+      rework: (taskId, instructions, initiator) => {
+        this.applyBoardAction(crypto.randomUUID(), { kind: 'rework', taskId, instructions }, initiator)
+      },
       now: this.now,
     })
     installStreamErrorGuards()
@@ -409,9 +399,6 @@ export class TaskBoardHostService {
     this.syncPowerReasons()
     this.pollTimer = this.timers.interval(() => { this.schedulePoll() }, sessionPollMs(this.sessionPollSeconds))
     this.schedulePoll()
-    // Boot is also the cleanup catch-up point: an execution that passed before
-    // the Host stopped may still hold its detail (a crash, a failed write).
-    this.cleanupPendingAcceptanceDetail()
     // Boot is a recovery point: an occurrence armed while the Host was down is
     // not replayed, and each schedule rolls to its next future target. A
     // schedule the Board should have served while running is then armed
@@ -466,11 +453,20 @@ export class TaskBoardHostService {
     this.emit()
   }
 
+  /**
+   * The board's published snapshot.
+   *
+   * Every read path serializes this object — the HTTP `state` answer, the
+   * `action` answer through {@link apply}, and the remote bridge's
+   * `board.snapshot` — so a provider's integration credentials are stripped
+   * once, here, instead of at each exit. The ledger keeps them verbatim for the
+   * provider's own in-process read.
+   */
   snapshot(): TaskBoardSnapshot {
     const state = this.ledger.state()
     const published = this.extensions.published()
     const cardDefaults = cardDefaultsOf(this.cardDefaults())
-    return {
+    return projectSnapshotForWire({
       schemaVersion: TASK_BOARD_SCHEMA_VERSION,
       revision: state.revision,
       tasks: state.tasks,
@@ -478,17 +474,15 @@ export class TaskBoardHostService {
       power: this.power.snapshot(),
       sessionDefaultPermission: this.ledger.sessionDefaultPermission,
       maxSubtaskDepth: this.ledger.maxSubtaskDepth,
-      teamRunAvailable: this.team !== undefined,
-      // The GLOBAL native-/goal switch is published live for the UI, but the
-      // service freezes its own read at launch: this mirror is for the FORM
-      // (enable/disable + explanation), never for a run already in flight.
-      goalRunEnabled: this.goalRunEnabled(),
-      // The new-card defaults are published live for the same reason the switch
-      // is: the create dialog prefills from them, and each creating session
-      // re-reads them for the create it submits.
+      // The new-card defaults are published live: the create dialog prefills
+      // from them, and each creating session re-reads them for the create it
+      // submits.
       ...(cardDefaults === undefined ? {} : { cardDefaults }),
+      // The attachment limits travel with the snapshot so the browser can
+      // refuse an oversized selection before it uploads anything.
+      ...(this.attachmentStore() === undefined ? {} : { attachmentLimits: publishedAttachmentLimits(this.attachmentStore()) }),
       ...(Object.keys(published).length === 0 ? {} : { extensions: published }),
-    }
+    })
   }
 
   /**
@@ -500,26 +494,13 @@ export class TaskBoardHostService {
   }
 
   /**
-   * The acceptance configuration the settings card displays: the live settings,
-   * the contract they resolve to, and the host catalog the choices come from.
-   *
-   * The card shows the RESOLVED route, not the raw configuration, so "inherit
-   * host" reads as the concrete model and reasoning level the next execution
-   * will actually freeze, including any recorded effort fallback.
-   * @returns the resolved acceptance options.
+   * The host model catalog the settings card's model and reasoning-level
+   * choices come from.
+   * @returns the catalog, or an empty one when this deployment serves none.
    */
-  async verificationOptions(): Promise<{
-    settings: VerificationSettings
-    contract: VerificationContract
-    catalog: ModelCatalogView
-  }> {
-    const settings = this.verificationSettings()
-    const catalog = await this.verificationCatalog()
-    return {
-      settings,
-      contract: resolveContract(settings, catalog),
-      catalog: catalog ?? { groups: [] },
-    }
+  async modelCatalogOptions(): Promise<{ catalog: ModelCatalogView }> {
+    const catalog = await this.modelCatalog()
+    return { catalog: catalog ?? { groups: [] } }
   }
 
   /** SSE frame payload; deliberately skips the tasks deep-clone of {@link snapshot}. */
@@ -561,6 +542,43 @@ export class TaskBoardHostService {
     return { ...action, input: { ...input, workspaceId } }
   }
 
+  /**
+   * Apply an action whose attachments the Host proved against the official
+   * storage first.
+   *
+   * This is the board's trust boundary for attachment metadata: the browser
+   * asserts the size, the type and the digest of every object it uploaded, and
+   * the Host reads the stored objects back (an image is compared, a file is
+   * streamed and its digest recomputed) before the ledger commits the claim.
+   * An attachment the storage cannot prove is refused, so a spoofed client
+   * claim never becomes a stored fact.
+   */
+  async applyVerified(requestId: string, action: TaskBoardAction, initiator?: string): Promise<TaskBoardSnapshot> {
+    if (!this.active) throw new Error('task board is disabled')
+    // A provider action never carries attachments: it is routed through the
+    // registry exactly like every other extension call.
+    if (action.kind === 'extension-action') return await this.apply(requestId, action, initiator)
+    await this.verifyActionAttachments(action)
+    return projectSnapshotForWire(this.applyBoardAction(requestId, action, initiator, true))
+  }
+
+  /**
+   * Prove every attachment of an action against the official storage.
+   *
+   * An action without attachments is untouched: the board keeps working in a
+   * deployment that serves no attachment storage at all.
+   */
+  private async verifyActionAttachments(action: Exclude<TaskBoardAction, { kind: 'extension-action' }>): Promise<void> {
+    const attachments = attachmentsOfAction(action)
+    if (attachments === undefined || attachments.length === 0) return
+    const store = this.attachmentStore()
+    if (store === undefined) throw new Error('this deployment serves no attachment storage')
+    // The failure keeps its CLASS: a storage that is unavailable must reach
+    // the caller as "the storage is unavailable" (503), not as a generic
+    // rejected action (400).
+    await verifyAttachments(store, attachments)
+  }
+
   apply(requestId: string, action: Extract<TaskBoardAction, { kind: 'extension-action' }>, initiator?: string): Promise<TaskBoardSnapshot>
   apply(requestId: string, action: Exclude<TaskBoardAction, { kind: 'extension-action' }>, initiator?: string): TaskBoardSnapshot
   apply(requestId: string, action: TaskBoardAction, initiator?: string): TaskBoardSnapshot | Promise<TaskBoardSnapshot>
@@ -581,7 +599,10 @@ export class TaskBoardHostService {
     if (action.kind === 'extension-action') {
       return this.handleExtensionAction(action)
     }
-    return this.applyBoardAction(requestId, action, initiator)
+    // The answer to a write is a read like any other — it crosses the same wire
+    // (the HTTP action route and the remote bridge's board.apply) — so it leaves
+    // through the same projection as snapshot().
+    return projectSnapshotForWire(this.applyBoardAction(requestId, action, initiator))
   }
 
   /**
@@ -589,16 +610,16 @@ export class TaskBoardHostService {
    * calls and the same-origin wire both land here, so the two surfaces can
    * never disagree about a card.
    */
-  private applyBoardAction(requestId: string, action: Exclude<TaskBoardAction, { kind: 'extension-action' }>, initiator?: string): TaskBoardSnapshot {
-    const before = this.statusMap()
-    // Fail closed before the ledger opens anything: a card opted into team
-    // execution cannot run in a deployment that serves no Agent Teams service,
-    // and silently degrading it to a plain cascade would misreport the work.
-    if (this.team === undefined && (action.kind === 'run' || action.kind === 'rerun')) {
-      const task = this.ledger.state().tasks.find(item => item.id === action.taskId)
-      if (task?.teamRun === true) throw new Error('Agent Teams is unavailable in this deployment')
+  private applyBoardAction(requestId: string, action: Exclude<TaskBoardAction, { kind: 'extension-action' }>, initiator?: string, attachmentVerified = false): TaskBoardSnapshot {
+    // Attachments reach the ledger only through the VERIFIED action path: the
+    // in-process capability face, the agent tools and the legacy import never
+    // carry them, and an action that does is refused here rather than
+    // committed without the storage proof.
+    if (!attachmentVerified && attachmentsOfAction(action) !== undefined) {
+      throw new Error('attachments must be applied through the verified attachment action route')
     }
-    if (action.kind === 'run' || action.kind === 'rerun') this.assertSpendCap()
+    const before = this.statusMap()
+    if (action.kind === 'run' || action.kind === 'rerun' || action.kind === 'rework') this.assertSpendCap()
     const result = this.ledger.applyRequest(requestId, this.withInheritedWorkspace(action, initiator), initiator)
     if (result.runs !== undefined) this.dispatchRuns(result.runs)
     // A committed write that can move a rule moves the nearest trigger;
@@ -687,92 +708,69 @@ export class TaskBoardHostService {
     this.listeners.clear()
   }
 
-  private async launch(opened: OpenedRun, others: readonly OpenedRun[] = [], schedule?: ScheduledRunContext, freezeContract?: RunContractFreezer): Promise<void> {
+  private async launch(opened: OpenedRun, schedule?: ScheduledRunContext, freezeCatalog?: RunCatalogFreezer): Promise<void> {
     /** The session this launch attached to the execution, once it exists. */
     let attached: string | undefined
     try {
-      // A team run always mints a fresh Lead session: teammates are immutable
-      // children of that session, so reusing an older one would collide on
-      // their names and orphan the previous team.
-      const team = opened.task.teamRun === true
-      const reuseSessionId = team ? undefined : await this.reuseSessionFor(opened.task)
-      // Both modes tell the launched agent what else this run opens; only a team
-      // run names teammates, because only then does this session own them.
-      const peers = others.length === 0 ? undefined : others.map(other => ({
-        id: other.task.id,
-        title: other.task.title,
-        ...(team ? { name: teammateName(other.task.title, other.execution.runGroupId ?? other.task.id, other.task.id) } : {}),
-      }))
+      // One run opens ONE session: the card's own. Its unfinished subtasks are
+      // dispatched from inside that session, so a card that carries them is
+      // forced under the dispatcher preset and told which cards to pick up. The
+      // force is applied here, per execution; the card's stored `mode` is
+      // never rewritten by it.
+      const forcedPreset = this.ledger.hasOutstandingDescendants(opened.task.id) ? LIANGSHEN_PRESET_ID : undefined
+      const descendants = forcedPreset === undefined ? [] : this.ledger.outstandingDescendants(opened.task.id)
+      // The rework this execution carries, when it carries one: it decides both
+      // the session this run continues in and the section the prompt states.
+      const rework = opened.execution.rework
+      // A forced preset is not the card's own composition, so continuing a
+      // session composed from another preset would be refused anyway: mint a
+      // fresh one and run the tree the way this execution requires. A rework
+      // has no such freedom — its whole point is the conversation the reviewer
+      // read — so it fails instead of quietly opening a new one.
+      let reuseSessionId: string | undefined
+      if (rework === undefined) {
+        reuseSessionId = forcedPreset === undefined ? await this.reuseSessionFor(opened.task) : undefined
+      } else {
+        if (forcedPreset !== undefined) throw new Error(REWORK_SESSION_REASON)
+        reuseSessionId = await this.reworkSessionFor(opened.task)
+      }
       // A cron-triggered run additionally states its own firing instant and
       // rule zone, so a scheduled job can resolve "today" without guessing.
-      const promptContext = peers === undefined && schedule === undefined ? undefined : {
-        ...(peers === undefined ? {} : { peers }),
-        ...(team ? { team: true } : {}),
+      const contextParts = {
+        ...(descendants.length === 0 ? {} : {
+          descendants: descendants.map(descendant => ({
+            id: descendant.id,
+            title: descendant.title,
+            status: descendant.status,
+          })),
+        }),
         ...(schedule === undefined ? {} : { schedule }),
+        ...(rework === undefined ? {} : { rework }),
       }
-      // Freeze this execution's acceptance contract BEFORE the session is
-      // prompted: a settings change made while the run is in flight must not
-      // retrofit the rule that will judge it. A card that opted out resolves the
-      // same contract from an OFF switch: the board-wide switch decides the
-      // default, the card decides this execution, and both are read here.
+      const promptContext = Object.keys(contextParts).length === 0 ? undefined : contextParts
+      // Freeze this run group's model catalog BEFORE the session is prompted: a
+      // catalog change made while the run is in flight must not change which
+      // reasoning level this execution is allowed to send.
       //
       // The read is the run GROUP's when the queue handed one down: admission
-      // delays a member's launch, so a per-execution read would let a settings
-      // edit made while later members wait reach some members of one run and not
-      // others. One group, one contract — and still frozen before the group's
+      // delays a member's launch, so a per-execution read would let a change
+      // made while later members wait reach some members of one run and not
+      // others. One group, one catalog — and still frozen before the group's
       // first session is prompted.
-      const { settings, globalGoalEnabled, catalog } = await (freezeContract ?? (() => this.freezeRunContract()))()
-      // The GLOBAL native-/goal switch is read ONCE per run group and carried by
-      // value for the whole execution: a settings edit after this point can only
-      // affect executions that start later.
-      // The card must ASK for the goal run: the option is off by default, so an
-      // absent value is a plain turn exactly like an explicit false.
-      const goalEnabled = globalGoalEnabled && opened.task.goalRun === true
-      // The card's opt-out is a DISTINCT reason, not the board switch: the
-      // report must be able to say which of the two turned the gate off.
-      const skippedBy: ExecutionVerification['applicability'] = opened.task.skipVerification === true ? 'skipped' : 'disabled'
-      const contract = resolveContract(
-        { ...settings, enabled: settings.enabled && opened.task.skipVerification !== true },
-        catalog,
-      )
-      // An execution that will not become a goal run can never fire the
-      // completion gate, so it is marked with the reason that actually applied:
-      // the global switch being off is its OWN reason, distinct from this run
-      // simply not becoming a goal run (the card never opted in, or a refused or
-      // unavailable /goal command), and it must never read as an accepted run.
-      // The reason names which switch withheld the goal: the GLOBAL master
-      // switch (this board never arms /goal) is a different fact from the card's
-      // own goal option staying off — which is the default, so it is what an
-      // untouched card gets.
-      const notArmed: ExecutionVerification['applicability'] = globalGoalEnabled ? 'goal-unavailable' : 'goal-disabled'
-      const initial: ExecutionVerification = {
-        contract,
-        attempts: [],
-        applicability: team ? 'team-member' : !contract.enabled ? skippedBy : notArmed,
-      }
-      this.ledger.setVerification(opened.task.id, opened.execution.id, initial)
+      const { catalog } = await (freezeCatalog ?? (() => this.readRunCatalog()))()
       const sessionId = await this.runner.launch(opened.task, {
         ...(reuseSessionId === undefined ? {} : { reuseSessionId }),
+        ...(forcedPreset === undefined ? {} : { agentPreset: forcedPreset }),
         ...(promptContext === undefined ? {} : { promptContext }),
-        // The frozen global switch travels with the launch, so the runner's
-        // arming decision is exactly the one made above.
-        goalEnabled,
-        // The same catalog snapshot the acceptance contract was frozen from.
+        // The same catalog snapshot the reasoning decision is resolved from.
         catalog,
-        // Bind the session to the execution before the prompt is queued, so the
-        // completion gate can never observe the agent without its binding.
+        // Bind the session to the execution before the prompt is queued.
         onSession: (id) => {
           attached = id
           this.ledger.attachSession(opened.task.id, opened.execution.id, id)
         },
-        onGoalArmed: (armed) => {
-          this.setApplicability(opened.task.id, opened.execution.id, team
-            ? 'team-member'
-            : !contract.enabled ? skippedBy : armed ? 'enforced' : notArmed)
-        },
       })
       if (attached === undefined) this.ledger.attachSession(opened.task.id, opened.execution.id, sessionId)
-      if (team) for (const teammate of others) this.scheduleTeammate(teammate, sessionId)
     } catch (error) {
       const launchedSession = error instanceof SessionLaunchError ? error.sessionId : undefined
       if (launchedSession !== undefined) {
@@ -790,27 +788,22 @@ export class TaskBoardHostService {
   }
 
   /**
-   * Read the acceptance contract one run group freezes, in the order the board
-   * has always read it: the acceptance settings, then the global native-/goal
-   * switch, then the model catalog that both resolves the contract's route and
-   * decides the reasoning effort the session may be given.
+   * Read the model catalog one run group freezes. The catalog is what decides
+   * whether a card's pinned reasoning level may be sent to the session.
    */
-  private async freezeRunContract(): Promise<FrozenRunContract> {
-    const settings = this.verificationSettings()
-    const globalGoalEnabled = this.goalRunEnabled() === true
-    const catalog = await this.verificationCatalog()
-    return { settings, globalGoalEnabled, catalog }
+  private async readRunCatalog(): Promise<FrozenRunCatalog> {
+    return { catalog: await this.modelCatalog() }
   }
 
   /**
-   * A {@link RunContractFreezer} that reads once and hands the SAME value to
+   * A {@link RunCatalogFreezer} that reads once and hands the SAME value to
    * every later caller of one run group. A read that fails is not cached: the
    * next member reads again, exactly as a per-execution read would have.
    */
-  private contractFreezerForRunGroup(): RunContractFreezer {
-    let pending: Promise<FrozenRunContract> | undefined
+  private catalogFreezerForRunGroup(): RunCatalogFreezer {
+    let pending: Promise<FrozenRunCatalog> | undefined
     return () => {
-      pending ??= this.freezeRunContract().catch((error: unknown) => {
+      pending ??= this.readRunCatalog().catch((error: unknown) => {
         pending = undefined
         throw error
       })
@@ -831,42 +824,6 @@ export class TaskBoardHostService {
     // that spent its last run). Re-arm so the restored occurrence is served
     // at its own instant rather than lost until some unrelated write.
     this.refreshSchedule()
-  }
-
-  private scheduleTeammate(opened: OpenedRun, leadSessionId: string): void {
-    this.enqueueLaunch(opened, () => this.spawnTeammate(opened, leadSessionId).catch(error => {
-      safeConsoleError('[dsh-task-board] teammate spawn settlement failed', error)
-    }))
-  }
-
-  /**
-   * Spawn one teammate inside the Lead session and attach the teammate's
-   * session to the subtask execution, so the existing session monitor settles
-   * it from the teammate's own turn like any other execution. A spawn that
-   * fails settles the subtask as failed immediately, which then folds into the
-   * Lead's cascade verdict.
-   */
-  private async spawnTeammate(opened: OpenedRun, leadSessionId: string): Promise<void> {
-    const team = this.team
-    if (team === undefined) {
-      this.settleAndNotify(opened.task.id, opened.execution.id, 'failed', 'Agent Teams is unavailable in this deployment')
-      return
-    }
-    try {
-      const member = await team.spawn({
-        leadSessionId,
-        name: teammateName(opened.task.title, opened.execution.runGroupId ?? opened.task.id, opened.task.id),
-        description: opened.task.title,
-        prompt: promptText(opened.task),
-      })
-      if (member.sessionId === undefined || member.sessionId === '') {
-        this.settleAndNotify(opened.task.id, opened.execution.id, 'failed', member.error ?? 'teammate provisioning failed')
-        return
-      }
-      this.ledger.attachSession(opened.task.id, opened.execution.id, member.sessionId)
-    } catch (error) {
-      this.settleAndNotify(opened.task.id, opened.execution.id, 'failed', error instanceof Error ? error.message : String(error))
-    }
   }
 
   /**
@@ -935,10 +892,13 @@ export class TaskBoardHostService {
    * reads no roster at all, and a read that fails mints a fresh conversation
    * exactly as an unknown roster always did.
    * @param task - the task about to run.
+   * @param force - continue the settled session regardless of the card's own
+   *   opt-in (a rework), which the reuse rule accepts without waiving any of its
+   *   evidence conditions.
    * @returns the session id to continue in, or undefined for a fresh session.
    */
-  private async reuseSessionFor(task: TaskRecord): Promise<string | undefined> {
-    if (task.reuseSession !== true) return undefined
+  private async reuseSessionFor(task: TaskRecord, force?: boolean): Promise<string | undefined> {
+    if (task.reuseSession !== true && force !== true) return undefined
     let running: Awaited<ReturnType<HostExecutionRunner['listRunning']>>
     try {
       running = await this.runner.listRunning()
@@ -950,7 +910,29 @@ export class TaskBoardHostService {
       return undefined
     }
     if (!running.known) return undefined
-    return reusableSessionId(task, new Set(running.items.filter(item => !item.running).map(item => item.sessionId)))
+    return reusableSessionId(
+      task,
+      new Set(running.items.filter(item => !item.running).map(item => item.sessionId)),
+      force === true ? { force: true } : {},
+    )
+  }
+
+  /**
+   * The session a rework continues, or the refusal that says why it cannot.
+   *
+   * A rework exists for one conversation — the one the reviewer read before
+   * sending the work back — so the evidence that this Host still reaches it is
+   * required, exactly as it is for a card that opted into reuse. What a rework
+   * does NOT get is the fresh-conversation fallback: launching there would hand
+   * the reviewer's instructions to an agent that never saw the work, so the run
+   * fails with a readable reason instead.
+   * @param task - the card being reworked.
+   * @returns the session id this rework continues in.
+   */
+  private async reworkSessionFor(task: TaskRecord): Promise<string> {
+    const sessionId = await this.reuseSessionFor(task, true)
+    if (sessionId === undefined) throw new Error(REWORK_SESSION_REASON)
+    return sessionId
   }
 
   /** Reuse the session list this poll already fetched: one list RPC per tick, not 1 + E. */
@@ -960,16 +942,6 @@ export class TaskBoardHostService {
   ): Promise<void> {
     for (const execution of executions) {
       if (execution.sessionId === undefined) continue
-      const record = this.ledger.getTask(execution.taskId)?.executions.find(entry => entry.id === execution.executionId)
-      const verification = record?.verification
-      // A cycle the gate already closed is decided here, without another
-      // inspection: the goal may still be active (or un-blockable) exactly
-      // because the acceptance failed, and the card must not stay in the
-      // running column waiting for a verdict that is already recorded.
-      if (verification?.failedReason !== undefined) {
-        this.settleAndNotify(execution.taskId, execution.executionId, 'failed', verification.failedReason)
-        continue
-      }
       try {
         // A team member's turn is read even while the roster calls its session
         // running: a durable teammate never goes idle for good.
@@ -982,29 +954,6 @@ export class TaskBoardHostService {
           continue
         }
         this.unreadablePolls.delete(execution.executionId)
-        // Forced acceptance: the old fallback paths — a completed turn, a
-        // paused goal, an unreadable projection, a manual settle — must never
-        // be mistaken for a verified success. Only a matching pass record
-        // settles this execution as succeeded.
-        if (result.outcome === 'succeeded' && verificationRequired(verification) && passedAttempt(verification) === undefined) {
-          // Two different failures share this branch, and they send the reader
-          // in opposite directions: attempts on record mean the judge ran and
-          // the work did not pass, while zero attempts mean the gate never
-          // opened at all (issue #1837) — the session narrated completion
-          // instead of calling `update_goal(action: complete)`.
-          this.settleAndNotify(
-            execution.taskId,
-            execution.executionId,
-            'failed',
-            verificationNeverInvoked(verification)
-              ? NEVER_INVOKED_VERIFICATION_REASON
-              : verificationOnlyInvalid(verification)
-                ? INVALID_ONLY_VERIFICATION_REASON
-                : NO_MATCHING_PASS_VERIFICATION_REASON,
-            result.summary,
-          )
-          continue
-        }
         // The run's closing text rides whichever verdict it earned: a failed
         // execution still leaves what it managed to say.
         this.settleAndNotify(execution.taskId, execution.executionId, result.outcome, 'error' in result ? result.error : undefined, result.summary)
@@ -1035,85 +984,18 @@ export class TaskBoardHostService {
       this.ledger.settle(taskId, executionId, outcome, error, summary)
       return
     }
-    const previousStatus = before?.status
+    // One settlement can move more than the settled card: a run whose own card
+    // is terminal also writes the inherited verdict onto the subtasks it never
+    // dispatched. Compare the whole board so the provider events cover those too.
+    const statuses = this.statusMap()
     this.ledger.settle(taskId, executionId, outcome, error, summary)
-    const task = this.ledger.getTask(taskId)
-    if (task !== undefined && previousStatus !== undefined && previousStatus !== task.status) {
-      this.extensions.emitStatusChanged({ taskId, status: task.status, previous: previousStatus })
-    }
+    this.emitStatusChanges(statuses)
     this.extensions.emitExecutionSettled({
       taskId,
       executionId,
       outcome,
       ...(error === undefined ? {} : { error }),
     })
-    // The pass record and the settlement are DURABLE by this point (both are in
-    // the ledger above), so the acceptance-only detail may now be cleaned. A
-    // cleanup failure is recorded against the execution and retried on the next
-    // Host start; it never revokes the pass this settlement just wrote.
-    if (outcome === 'succeeded') this.cleanupAcceptanceDetail(taskId, executionId)
-  }
-
-  /**
-   * Remove one execution's acceptance-only detail after it PASSED and settled.
-   *
-   * Deliberately narrow: only the acceptance mechanism's own per-attempt
-   * material (findings, invalid diagnostics, the bulky judge side) is removed,
-   * and only for THIS execution, keyed by its own id in the ledger it belongs
-   * to. No user file, task artifact, raw session history or other execution's
-   * record is read or written. Idempotent by the record's own state, and it
-   * clearly never touches a run that did not pass (the caller's guard) — a
-   * failed or invalid execution keeps everything a repair or a review needs.
-   * @param taskId - the task whose execution settled.
-   * @param executionId - the settled execution.
-   */
-  private cleanupAcceptanceDetail(taskId: string, executionId: string): void {
-    const execution = this.ledger.getTask(taskId)?.executions.find(entry => entry.id === executionId)
-    const verification = execution?.verification
-    // Only an execution with a REAL pass record is cleaned. An execution whose
-    // acceptance never ran (no block) or was disabled/skipped has nothing this
-    // mechanism created, and a failed one must keep its evidence.
-    if (verification === undefined || passedAttempt(verification) === undefined) return
-    if (verification.cleanup?.state === 'cleaned') return
-    try {
-      const cleaned = withAcceptanceDetailCleared(verification, this.now())
-      if (cleaned === undefined) return
-      this.ledger.setVerification(taskId, executionId, cleaned)
-    } catch (error) {
-      // Record the failure so the UI can say the cleanup is pending and the
-      // Host retries it at start; the pass itself is untouched.
-      const attempts = (verification.cleanup?.attempts ?? 0) + 1
-      this.ledger.setVerification(taskId, executionId, {
-        ...verification,
-        cleanup: {
-          state: 'failed',
-          attempts,
-          startedAt: verification.cleanup?.startedAt ?? this.now(),
-          lastError: error instanceof Error ? error.message : String(error),
-          audit: verification.cleanup?.audit ?? [],
-        },
-      })
-      safeConsoleError('[dsh-task-board] acceptance-detail cleanup failed; it is retried on the next Host start', error)
-    }
-  }
-
-  /**
-   * Catch-up pass: clean the acceptance detail of every execution that PASSED
-   * and settled but whose cleanup did not finish (a crash, a failed write, a
-   * Host killed mid-cleanup).
-   *
-   * The same bounds as any other cleanup apply — only a real pass record on a
-   * settled execution is touched — so this can never delete material belonging
-   * to an execution that did not pass, and never a user file.
-   */
-  private cleanupPendingAcceptanceDetail(): void {
-    for (const task of this.ledger.allTasks()) {
-      for (const execution of task.executions) {
-        if (execution.endedAt === undefined) continue
-        if (execution.result !== 'succeeded') continue
-        this.cleanupAcceptanceDetail(task.id, execution.id)
-      }
-    }
   }
 
   private noteUnreadableInspection(execution: OpenExecutionReference, reason: string | undefined): void {
@@ -1218,42 +1100,22 @@ export class TaskBoardHostService {
   }
 
   /**
-   * Launch one run set. The root goes first and receives the run shape in its
-   * prompt (which members this run opens, and how they run); every plain-cascade
-   * member then launches on its own so one refused participant cannot hold the
-   * others back. A team run's members are spawned inside the root's Lead
-   * session instead, once that session exists.
+   * Launch the one run a run request opened. A run request names one card and
+   * opens one execution for it; the card's own session dispatches its subtasks
+   * as subagents, so nothing else is enqueued here.
    *
-   * Every launch of one run set goes through the admission queue, which admits
-   * at most `runLaunchWidth` of them at a time — the whole subtree still opens,
-   * members just enter the running column in batches. Order inside the group is
-   * the order they are enqueued here, so the root's session always exists before
-   * any member's, and one member's launch settling (or failing) is what admits
-   * the next. All members share the one contract this group freezes.
+   * The launch still goes through the admission queue, which admits at most
+   * `runLaunchWidth` launches at a time — that bound now applies across
+   * concurrent runs rather than across the members of one run.
    */
   private dispatchRuns(runs: readonly OpenedRun[], schedule?: ScheduledRunContext): void {
-    if (runs.length === 0) return
-    const root = runs.find(run => run.dispatch !== 'teammate') ?? runs[0]
-    const others = runs.filter(run => run !== root)
-    const freezeContract = this.contractFreezerForRunGroup()
-    this.scheduleLaunch(root, others, schedule, freezeContract)
-    for (const run of others) {
-      if (run.dispatch !== 'teammate') this.scheduleLaunch(run, [], schedule, freezeContract)
-    }
+    const root = runs[0]
+    if (root === undefined) return
+    this.scheduleLaunch(root, schedule, this.catalogFreezerForRunGroup())
   }
 
-  /**
-   * Move one execution's applicability without touching its frozen contract or
-   * its recorded attempts (used when the run's goal form becomes known).
-   */
-  private setApplicability(taskId: string, executionId: string, applicability: ExecutionVerification['applicability']): void {
-    const verification = this.ledger.getTask(taskId)?.executions.find(entry => entry.id === executionId)?.verification
-    if (verification === undefined || verification.applicability === applicability) return
-    this.ledger.setVerification(taskId, executionId, { ...verification, applicability })
-  }
-
-  private scheduleLaunch(opened: OpenedRun, others: readonly OpenedRun[] = [], schedule?: ScheduledRunContext, freezeContract?: RunContractFreezer): void {
-    this.enqueueLaunch(opened, () => this.launch(opened, others, schedule, freezeContract).catch(error => {
+  private scheduleLaunch(opened: OpenedRun, schedule?: ScheduledRunContext, freezeCatalog?: RunCatalogFreezer): void {
+    this.enqueueLaunch(opened, () => this.launch(opened, schedule, freezeCatalog).catch(error => {
       safeConsoleError('[dsh-task-board] execution launch settlement failed', error)
     }), schedule)
   }

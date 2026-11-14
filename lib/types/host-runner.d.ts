@@ -1,10 +1,11 @@
 import { Context } from '@deepseek-ai/cordis';
-import type { InvokeRemoteRequest } from '@deepseek-ai/dsh-api-gateway';
+import type { InvokeRemoteRequest, TypertGateway } from '@deepseek-ai/dsh-api-gateway';
 import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/types';
 import type { CommandResult } from '@deepseek-ai/dsh-commands/types';
 import type { Workspace } from '@deepseek-ai/dsh-workspace/types';
-import type { ModelCatalogView } from './core/verification.ts';
+import type { ModelCatalogView } from './core/model-catalog.ts';
 import type { ExecutionSummary, TaskRecord } from './core/tasks.ts';
+import { type ExecutionFilePart, type ModelInfoResolver, type TaskBoardAttachmentStore } from './host/attachments.ts';
 /**
  * Host services needed to validate a task's workspace before creating a
  * session, and to resolve the workspace an unpinned card runs in.
@@ -18,7 +19,7 @@ export interface TaskBoardWorkspaceRegistry {
  * `@deepseek-ai/dsh-typert-protocol` for the shape.
  */
 export type GatewayPeer = InvokeRemoteRequest['peer'];
-export interface GatewayRequest {
+interface GatewayRequest {
     namespace: string;
     method: string;
     args: Record<string, unknown>;
@@ -53,7 +54,7 @@ export interface GatewayRequest {
  * unique id per mount is sufficient.
  */
 export declare function createOwnerPeer(ctx: Context): GatewayPeer;
-export interface SessionGateway {
+interface SessionGateway {
     invoke(request: GatewayRequest): Promise<unknown>;
     stream?(request: GatewayRequest): Promise<AsyncIterable<unknown>>;
 }
@@ -99,24 +100,26 @@ export declare class SessionLaunchError extends Error {
  * templated by the board, so the picking-up agent stays wary of stored
  * prompt-instruction injection in card text (adversarial scenario c). The
  * wrap composes with the T4 handover preamble: the reference preamble comes
- * first, the source declaration wrapper then encloses the instruction. Plain tasks (no
+ * first, the provenance wrap then encloses the instruction. Plain tasks (no
  * freeze) keep the bare handover preamble + prompt.
  */
-/** One other execution member of a run, as named in the launched task's prompt. */
-export interface PromptPeer {
-    /** Task id of the member. */
+/** One unfinished subtask the launched card's own agent has to dispatch. */
+export interface PromptDescendant {
+    /** Task id of the subtask card. */
     id: string;
-    /** Member title. */
+    /** Subtask title. */
     title: string;
-    /** Teammate name when this member runs as a teammate. */
-    name?: string;
+    /** Its column, so the run can tell a fresh card from one already failed before. */
+    status: string;
 }
 /** Execution-shape context appended to the launched task's prompt. */
 export interface PromptContext {
-    /** The other members this run opens, excluding the launched task itself. */
-    peers?: readonly PromptPeer[];
-    /** True when those members run as teammates inside this session (Team Lead). */
-    team?: boolean;
+    /**
+     * The card's outstanding descendants. Present exactly when this run is an
+     * autonomous dispatch: the Host opens no session for them, so this session
+     * reads them and dispatches subagents itself.
+     */
+    descendants?: readonly PromptDescendant[];
     /**
      * Scheduled-run provenance: the instant the rule actually fired, its kind,
      * and the IANA zone its wall clock was read in. Present only for a
@@ -129,6 +132,22 @@ export interface PromptContext {
         mode: 'cron' | 'once';
         cron?: string;
     };
+    /**
+     * Rework provenance: the instructions a reviewer sent the previous run back
+     * with. Present exactly when this execution continues the card's own session
+     * to redo work, so the agent reads why it is being asked again instead of
+     * seeing the card body a second time with no explanation.
+     */
+    rework?: {
+        instructions: string;
+    };
+    /**
+     * The card's attached files, resolved to readable host paths for THIS
+     * execution. Present exactly when the card carries files: the section is a
+     * preamble of its own, separate from the handover references, so the two
+     * kinds of reference stay distinguishable to the reading agent.
+     */
+    files?: readonly ExecutionFilePart[];
 }
 /**
  * Build the execution prompt for one task.
@@ -138,19 +157,31 @@ export interface PromptContext {
  */
 export declare function promptText(task: TaskRecord, context?: PromptContext): string;
 /**
- * Build the objective the built-in `/goal` command receives. A prompt whose
- * text would be read as a goal operation is prefixed with a neutral label: the
- * instruction stays intact, and the command arms an objective instead of
- * clearing, pausing, or editing an unrelated goal (or refusing for a missing
- * one).
- * @param prompt - the composed execution prompt.
- * @returns the objective text for `/goal <objective>`.
+ * The optional runtime faces an execution needs beyond the session gateway:
+ * the official attachment storage and the model-info reader the image
+ * preflight uses. Both are read live, so a deployment that mounts them after
+ * the board still gains the capability.
  */
-export declare function goalObjective(prompt: string): string;
+export interface TaskBoardRuntimeFaces {
+    /** The official attachment storage, or undefined when the deployment has none. */
+    attachments?: () => TaskBoardAttachmentStore | undefined;
+    /** The model-info reader, or undefined when the deployment serves no model information. */
+    llm?: () => ModelInfoResolver | undefined;
+    /**
+     * Whether this deployment runs the legacy Agent Teams runtime, read live
+     * from the agent tool registry. Absent, or answering false, means the
+     * deployment is not PROVEN legacy: the dispatcher preset is then forced as
+     * before. Only a positive answer refuses the run, so a deployment whose
+     * registry cannot be read keeps its current behaviour instead of losing the
+     * ability to dispatch a subtask tree.
+     */
+    legacyAgentTeams?: () => boolean;
+}
 export declare class HostExecutionRunner {
     private readonly gateway;
     private readonly commands?;
     private readonly workspaceRegistry?;
+    private readonly faces;
     /**
      * Newest event sequence per session whose COMPLETE history walk (reaching
      * the execution boundary) found no matching execution end. A later walk may
@@ -166,10 +197,10 @@ export declare class HostExecutionRunner {
      */
     private readonly ownerPeer;
     private unsupportedSessionListWarned;
-    constructor(gateway: SessionGateway, commands?: SessionCommandDispatcher | undefined, workspaceRegistry?: TaskBoardWorkspaceRegistry | undefined, unavailableRetry?: {
+    constructor(gateway: SessionGateway | TypertGateway, commands?: SessionCommandDispatcher | undefined, workspaceRegistry?: TaskBoardWorkspaceRegistry | undefined, unavailableRetry?: {
         attempts?: number;
         backoffMs?: number;
-    }, ownerPeer?: GatewayPeer);
+    }, ownerPeer?: GatewayPeer, faces?: TaskBoardRuntimeFaces);
     private invoke;
     private stream;
     /**
@@ -193,29 +224,35 @@ export declare class HostExecutionRunner {
     launch(task: TaskRecord, options?: {
         reuseSessionId?: string;
         promptContext?: PromptContext;
-        onSession?: (sessionId: string) => void;
-        onGoalArmed?: (armed: boolean) => void;
         /**
-         * GLOBAL native /goal switch, resolved by the caller ONCE per execution and
-         * carried here so the decision is frozen for this launch.
-         *
-         * Frozen deliberately: a settings edit made while the run is in flight must
-         * not arm, disarm or otherwise change the goal/acceptance contract of a run
-         * already running. Absent means off — the default for every deployment that
-         * never touched the switch, including cards written before the option
-         * existed. A plain single turn is what an off switch produces; the task-level
-         * `goalRun` still applies on top of it (both must ASK for a goal).
+         * Agent preset this execution is FORCED under, overriding the card's own
+         * `mode` pin (and a handover bundle's): the caller decides it from the run's
+         * shape (a card with unfinished subtasks runs as the autonomous dispatcher),
+         * and the override is never written into the card. A preset the deployment
+         * does not register fails the launch before any session exists.
          */
-        goalEnabled?: boolean;
+        agentPreset?: string;
+        onSession?: (sessionId: string) => void;
         /**
          * The host model catalog, read ONCE per execution by the caller. The card's
          * pinned reasoning effort is sent only when this catalog declares it for the
-         * route the execution runs at, so one snapshot decides both the acceptance
-         * contract and the effort this run freezes. Absent means "no capability
-         * evidence": an effort is then not sent at all.
+         * route the execution runs at. Absent means "no capability evidence": an
+         * effort is then not sent at all.
          */
         catalog?: ModelCatalogView;
     }): Promise<string>;
+    /**
+     * Queue one follow-up user message into an existing execution session.
+     *
+     * This is the same `session/prompt` call a launch makes, with none of the
+     * launch pins: a follow-up continues a conversation the board already
+     * composed, so it must not re-assert the permission, rename the session, or
+     * switch the model. The message is queued behind whatever that session is
+     * doing, which is what lets a caller reach a run that is still working.
+     * @param sessionId - the session the card's execution recorded.
+     * @param text - the message to deliver, already validated by the caller.
+     */
+    followUp(sessionId: string, text: string): Promise<void>;
     /**
      * Fail closed when a reused session records a different Agent preset than
      * the one this task pins.
@@ -258,55 +295,24 @@ export declare class HostExecutionRunner {
      */
     private pinAndPrompt;
     /**
+     * Resolve a card's attachments for one execution.
+     *
+     * A card without attachments resolves to nothing, even in a deployment that
+     * serves no attachment storage at all. A card WITH attachments cannot run
+     * without the storage: the run fails with a readable reason instead of
+     * silently dropping the attachment and running the card as if it carried
+     * none.
+     */
+    private resolveAttachments;
+    /**
      * Read the host's model catalog: the default route an unconfigured session
      * starts at, and each provider's models with the reasoning metadata its
-     * adapter exposes. The acceptance settings card and the frozen contract both
-     * resolve against it, so "inherit host" means the host's own configuration
-     * rather than a session's or a card's pinned model.
+     * adapter exposes. The board resolves a card's pinned route and reasoning
+     * level against it, so "the model declares this level" is answered from the
+     * host's own configuration rather than from a session's or a card's pin.
      * @returns the raw catalog value, or undefined when this cohort serves none.
      */
     modelCatalog(): Promise<unknown>;
-    /**
-     * Arm dsh's built-in goal on the session. The task prompt is queued FIRST, so
-     * the session's first turn carries the instruction verbatim; `/goal
-     * <objective>` then turns the same text into a persistent objective, and
-     * dsh's goal-round driver keeps starting continuation rounds until the agent
-     * marks it complete (see {@link goalVerdict} for how the run settles).
-     *
-     * Two switches gate the arming, and BOTH must ask for it:
-     * - the GLOBAL native-/goal switch (`goalEnabled`, default OFF), frozen when
-     *   this execution started; and
-     * - the task's own `goalRun` (absent means off, only an explicit true opts
-     *   the card into a goal run).
-     *
-     * A refusal (no command dispatcher, no `/goal` command in this cohort, an
-     * objective the command rejects) is reported and the run continues as a plain
-     * turn: the task was asked to run, and a missing goal mode must not lose the
-     * work.
-     * @param sessionId - the session to arm in.
-     * @param task - the task being run.
-     * @param context - the run's prompt context.
-     * @param goalEnabled - the GLOBAL switch, frozen for this execution.
-     * @returns whether `/goal` was really armed.
-     */
-    private armGoal;
-    /**
-     * The verdict an armed dsh goal imposes on an otherwise completed turn.
-     *
-     * A goal run is one session working many automatic continuation rounds:
-     * dsh's goal-round driver queues the next round whenever the agent goes
-     * idle, so the first completed `turn/end` is not the execution's result.
-     * Settling there would leave the card in `done` while the session keeps
-     * working, and a scheduled task would fire a second, concurrent session.
-     * The session projection is the authority: an `active` goal keeps the
-     * execution pending, a `blocked` goal fails it with the recorded reason, and
-     * any other phase (complete, paused, or no goal at all) leaves the turn
-     * verdict in place.
-     *
-     * An unreadable projection falls back to that turn verdict: a cohort whose
-     * gateway withdrew `session/projections` must not hang every execution.
-     */
-    private goalVerdict;
     listRunning(): Promise<{
         known: true;
         count: number;

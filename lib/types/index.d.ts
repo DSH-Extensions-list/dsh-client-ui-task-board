@@ -9,13 +9,15 @@ import type { Context, Volatile } from '@deepseek-ai/cordis';
 import z from '@deepseek-ai/schemastery';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { LlmRuntime } from '@deepseek-ai/dsh-llm';
-import { type HostTimerFace, type TaskBoardTeamDispatcher } from './host-service.ts';
+import { type HostTimerFace } from './host-service.ts';
 import { type TaskPermission } from './core/tasks.ts';
+import { type TaskBoardConnectionTrust } from './host-routes.ts';
+import type { ModelInfoResolver, TaskBoardAttachmentStore } from './host/attachments.ts';
 /** Default environment variable holding the authenticated proxy token. */
 export declare const DEFAULT_PROXY_TOKEN_ENV = "DSH_TASK_BOARD_PROXY_TOKEN";
 export declare const inject: string[];
 /** Model-facing announcement: plugin presence, capabilities, and limits. */
-export declare const TASK_BOARD_GUIDANCE = "The dsh-task-board plugin is installed locally for the DSH Web GUI. Open it from the Task Board item in the sidebar. It is maintained in the dsh-web plugin monorepo at packages/dsh-task-board and can be installed through the web-ui-all aggregate package. Capabilities: manage tasks on a multi-column board backed by a Host-authoritative ledger; the Host continues execution and settlement after the browser closes; tasks can pin a workspace, agent preset, and permission; tasks can have subtasks (configurable depth limit 1..3, default 1, so subtasks cannot have subtasks by default); running a parent executes its subtask tree concurrently; subtasks can override permission and model independently. The plugin also registers task_board_* agent tools (list/get/create/update/set_parent/run/manage/schedule), which any session can use to read and write the board, subtasks, and schedules. Running a task performs real work and consumes API quota. A binding above the session default permission still requires human confirmation in the GUI; the tools deliberately provide no confirmation action. Five-field cron schedules use the Host local time zone, and missed triggers are not replayed. Optional idle system-sleep protection is off by default; it allows the display to turn off but does not promise to prevent lid closure, manual sleep, hibernation, shutdown, or waking an already sleeping machine. Execution consumes API quota. When the user refers to the task board, board, or scheduled tasks, treat that as referring to this plugin. If you also use todo_write to maintain a visible session plan, call todo_write once more before your final response: mark the last completed step completed and leave no in_progress steps when nothing remains.";
+export declare const TASK_BOARD_GUIDANCE = "\u672C\u673A\u5DF2\u5B89\u88C5 dsh-task-board \u63D2\u4EF6\uFF08DSH Web GUI \u7684\u4EFB\u52A1\u770B\u677F\uFF09\uFF1A\u4FA7\u8FB9\u680F\u300C\u4EFB\u52A1\u770B\u677F\u300D\u5165\u53E3\uFF1B\u5728 dsh-web \u63D2\u4EF6\u5168\u5BB6\u6876\u4ED3\u5E93\uFF08packages/dsh-task-board\uFF09\u7EDF\u4E00\u7EF4\u62A4\uFF0C\u7ECF\u805A\u5408\u5305 web-ui-all \u4E00\u952E\u5B89\u88C5\u3002\u80FD\u529B\uFF1A\u591A\u5217\u770B\u677F\u7BA1\u7406\u4EFB\u52A1\uFF1BHost \u6743\u5A01\u8D26\u672C\uFF1B\u5173\u95ED\u6D4F\u89C8\u5668\u540E\u4ECD\u7531 Host \u6267\u884C\u548C\u7ED3\u7B97\uFF1B\u4EFB\u52A1\u53EF\u9489\u4F4F\u5DE5\u4F5C\u533A\u3001agent \u9884\u8BBE\u548C\u6743\u9650\uFF1B\u4EFB\u52A1\u53EF\u5EFA\u5B50\u4EFB\u52A1\uFF08\u6DF1\u5EA6\u4E0A\u9650\u53EF\u914D 1..3\uFF0C\u9ED8\u8BA4 1 \u5C42\uFF0C\u5B50\u4EFB\u52A1\u4E0D\u80FD\u518D\u5E26\u5B50\u4EFB\u52A1\uFF09\uFF0C\u6267\u884C\u7236\u4EFB\u52A1\u4F1A\u5E76\u53D1\u6267\u884C\u5176\u5B50\u4EFB\u52A1\u6811\uFF0C\u5B50\u4EFB\u52A1\u53EF\u5355\u72EC\u8986\u76D6\u6743\u9650\u4E0E\u6A21\u578B\uFF1B\u53E6\u6CE8\u518C task_board_* agent \u5DE5\u5177\uFF08list/get/create/update/set_parent/run/manage/schedule\uFF09\uFF0C\u4EFB\u4F55\u4F1A\u8BDD\u90FD\u53EF\u76F4\u63A5\u8BFB\u5199\u770B\u677F\u3001\u5B50\u4EFB\u52A1\u4E0E\u5B9A\u65F6\u8BA1\u5212\uFF0C\u4F46\u8FD0\u884C\u4EFB\u52A1\u4F1A\u771F\u5B9E\u6267\u884C\u5E76\u6D88\u8017\u989D\u5EA6\uFF0C\u9AD8\u4E8E\u4F1A\u8BDD\u9ED8\u8BA4\u6743\u9650\u7684\u7ED1\u5B9A\u4ECD\u5FC5\u987B\u7531\u7528\u6237\u5728 GUI \u4EBA\u5DE5\u786E\u8BA4\uFF08\u5DE5\u5177\u523B\u610F\u4E0D\u63D0\u4F9B\u786E\u8BA4\u80FD\u529B\uFF09\uFF1B\u652F\u6301 Host \u672C\u5730\u65F6\u533A\u7684 5 \u6BB5 cron\uFF0C\u9519\u8FC7\u7684\u89E6\u53D1\u70B9\u4E0D\u8865\u8DD1\uFF1B\u53EF\u9009\u4E14\u9ED8\u8BA4\u5173\u95ED\u7684\u7A7A\u95F2\u7CFB\u7EDF\u7761\u7720\u4FDD\u62A4\u5141\u8BB8\u5C4F\u5E55\u7184\u706D\uFF0C\u4F46\u4E0D\u627F\u8BFA\u62E6\u622A\u5408\u76D6\u3001\u624B\u52A8\u7761\u7720\u3001\u4F11\u7720\u3001\u5173\u673A\u6216\u5524\u9192\u5DF2\u7761\u7720\u673A\u5668\u3002\u6267\u884C\u6D88\u8017 API \u989D\u5EA6\u3002\u7528\u6237\u63D0\u5230\u300C\u4EFB\u52A1\u770B\u677F / \u770B\u677F / \u5B9A\u65F6\u4EFB\u52A1\u300D\u65F6\u5373\u6307\u672C\u63D2\u4EF6\uFF0C\u8BF7\u636E\u6B64\u534F\u4F5C\u3002\u82E5\u4F60\u540C\u65F6\u7528 todo_write \u7EF4\u62A4\u4F1A\u8BDD\u9876\u90E8\u7684\u53EF\u89C1\u8BA1\u5212\u5217\u8868\uFF0C\u6700\u7EC8\u56DE\u590D\u524D\u5FC5\u987B\u518D\u6B21\u8C03\u7528 todo_write \u6536\u5C3E\uFF1A\u6CA1\u6709\u5269\u4F59\u5DE5\u4F5C\u65F6\u4E0D\u8981\u4FDD\u7559 in_progress\uFF0C\u5DF2\u5B8C\u6210\u7684\u6700\u540E\u4E00\u6B65\u8981\u6807\u4E3A completed\u3002";
 /**
  * Plugin config, validated by the same-named schemastery schema.
  *
@@ -47,6 +49,19 @@ export interface Config {
     /** Environment variable whose value the authenticated proxy injects upstream. */
     proxyTokenEnv?: string;
     /**
+     * Whether the operator's OWN reverse proxy or tunnel may speak for the
+     * browser (default OFF). Off keeps the pre-existing fence exactly: a request
+     * that carries a forwarding header is never local, so only a direct loopback
+     * client or an allowlisted token-injecting proxy reaches the board (issue
+     * #1906). On admits one narrower case — a forwarded request whose socket and
+     * Host are both this machine's loopback upstream, i.e. the proxy dials the
+     * board itself (issue #1918) — and still requires the browser same-origin
+     * marker, so a third party's tunnel is only trusted while the operator says
+     * it is. Volatile: the fence reads it at each request, so an edit binds the
+     * next request without re-registering the routes.
+     */
+    trustForwardedProxy?: Volatile<boolean>;
+    /**
      * An explicit baseline for the permission confirmation gate. Left unset, the
      * board follows the Host's own default permission preset — the value new DSH
      * sessions start at — and falls back to `read-only` when the deployment
@@ -58,8 +73,8 @@ export interface Config {
     /**
      * Subtask depth limit, 1..3 (default 1). At 1 a task may carry one level of
      * subtasks and a subtask cannot be given subtasks of its own; raising it
-     * allows deeper trees. Every extra level multiplies the sessions one run
-     * of the root task opens, so the ceiling is deliberately small.
+     * allows deeper trees. Every extra level is another tree the card's own
+     * session may have to dispatch, so the ceiling is deliberately small.
      */
     maxSubtaskDepth?: Volatile<number>;
     /**
@@ -71,13 +86,13 @@ export interface Config {
     sessionPollSeconds?: Volatile<number>;
     /**
      * How many run launches this board may have in flight at once (1..16,
-     * default 3). One run opens its whole subtree, so without a bound the Host
-     * asks DSH for every member's session in the same tick; this is the mechanism
-     * that enforces the repository's measured guidance for heavy implementation
-     * subagents. Members wait their turn instead of being dropped: the subtree
-     * still opens completely, they only enter the running column in batches. Read
-     * at each admission, so an edit bounds the next launch of a run that is still
-     * queueing.
+     * default 3). A run opens one session, so a burst is several cards run at
+     * once (several tabs, or a due schedule firing while a manual run starts);
+     * without a bound the Host would ask DSH for all of them in the same tick.
+     * This is the mechanism that enforces the repository's measured guidance for
+     * heavy implementation subagents. Runs wait their turn instead of being
+     * dropped, and every one of them still starts. Read at each admission, so an
+     * edit bounds the next launch of a run that is still queueing.
      */
     runLaunchWidth?: Volatile<number>;
     /**
@@ -89,28 +104,6 @@ export interface Config {
      * is skipped onto the scheduler with its run budget untouched.
      */
     spendBudgetTokens?: Volatile<number>;
-    /**
-     * Continuable-subagent provider the Agent Teams service uses to compose a
-     * teammate. Matches the Agent Teams tool plugin's `freshProvider` default;
-     * only team-mode runs use it.
-     */
-    teamProvider?: string;
-    /**
-     * GLOBAL native /goal switch (default OFF), the master control over whether
-     * this board starts a run with dsh's built-in /goal at all. A run uses native
-     * /goal only when THIS is on AND the task's own `goalRun` is not off; while
-     * it is off every task runs one plain turn.
-     *
-     * The value is frozen when an execution starts, so toggling it only affects
-     * executions that begin afterwards and never re-writes a task's stored
-     * `goalRun` preference. A run that consequently does not execute native
-     * /goal is marked as such (its acceptance applicability is `goal-disabled`)
-     * and is never reported as a passed goal acceptance or failed for lacking a
-     * completion call. Independent of `goalVerification`; acceptance governs the
-     * completing call of a goal-form run, this switch governs whether the run
-     * becomes a goal run.
-     */
-    goalRunEnabled?: Volatile<boolean>;
     /**
      * Agent preset a NEW card starts from (volatile, default blank = not set).
      * A prefill, never a pin: the create dialog opens with it selected, the
@@ -138,60 +131,13 @@ export interface Config {
      * model, and a blank `cardDefaultModel` makes it inert.
      */
     cardDefaultReasoningEffort?: Volatile<string>;
-    /**
-     * Goal acceptance for executions this board starts (default ON). When on,
-     * update_goal(action: complete) inside a task execution is refused until an
-     * acceptance pass is recorded for that execution: the three coding criteria,
-     * a 0.65 threshold, two rounds per criterion with the A/B slots swapped, and
-     * at most two acceptances per execution — the first failure returns its
-     * findings to the fixing agent, the second ends the cycle. The switch only
-     * affects goal-form executions of the board; plain chat and a task pinned to
-     * goalRun: false are untouched. When a separate third-party verifier also
-     * runs its own automatic acceptance, both judges score independently: this
-     * one gates completion, the other only steers, and no public interface lets
-     * the two share a verdict.
-     */
-    goalVerification?: Volatile<boolean>;
-    /**
-     * Judge model for goal acceptance as provider/model. Blank inherits the HOST's
-     * own model catalog default — never the card's pinned execution model.
-     */
-    goalVerificationModel?: Volatile<string>;
-    /**
-     * Reasoning effort for the judge. Blank inherits the host default level; an
-     * effort the resolved model does not declare is dropped instead of being
-     * sent, and the fallback to the model's own default is reported.
-     */
-    goalVerificationReasoningEffort?: Volatile<string>;
-    /**
-     * Ceiling of ONE judge request of a goal acceptance, in seconds
-     * (30..600, default 150). One acceptance issues six judge requests (three
-     * criteria times two rounds), so a ceiling that is too small turns a slow but
-     * healthy judge route into a wall of timeouts, and every timeout was charged
-     * as an acceptance anomaly. Raise it for a reasoning model reading a long
-     * trace.
-     */
-    goalVerificationCallTimeoutSeconds?: Volatile<number>;
-    /**
-     * Total ceiling of ONE goal acceptance attempt, in seconds (120..1800,
-     * default eight times the per-call default). Keep it at or above
-     * `goalVerificationCallTimeoutSeconds` times six or an acceptance can never
-     * finish: the attempt then ends early with a budget stop that judges nothing
-     * and spends no acceptance budget.
-     */
-    goalVerificationBudgetSeconds?: Volatile<number>;
 }
-/**
- * Continuable-subagent provider for fresh teammates, matching the Agent Teams
- * tool plugin's own `freshProvider` default.
- */
-export declare const DEFAULT_TEAM_PROVIDER = "spawn";
 /**
  * Profile-patch shape of {@link Config}: what the Host validates the row's
  * config against, before the schema turns volatile fields into live references
  * and applies defaults. Declared separately because the two sides no longer
  * share one shape, so the schema is annotated `z<ConfigInput, Config>` — the
- * same split `dsh-git-graph` uses. The annotation is also what keeps the
+ * same split the git-family packages use. The annotation is also what keeps the
  * emitted declaration portable: an unannotated schema holding a nested object
  * array infers a type that cannot be named without reaching into a transitive
  * dependency's own types.
@@ -207,6 +153,8 @@ export interface ConfigInput {
     trustedProxyHosts?: string[];
     /** Environment variable whose value the authenticated proxy injects. */
     proxyTokenEnv?: string;
+    /** Trust a forwarded request that landed on this machine's loopback upstream; default off. */
+    trustForwardedProxy?: boolean;
     /** Explicit baseline for the permission confirmation gate; unset follows the Host default. */
     sessionDefaultPermission?: TaskPermission;
     /** Subtask depth limit, 1..3. */
@@ -217,10 +165,6 @@ export interface ConfigInput {
     runLaunchWidth?: number;
     /** Daily token ceiling for board runs; 0 disables the gate. */
     spendBudgetTokens?: number;
-    /** Continuable-subagent provider the Agent Teams service composes a teammate from. */
-    teamProvider?: string;
-    /** Global native /goal switch; default off, frozen per execution. */
-    goalRunEnabled?: boolean;
     /** Agent preset a new card starts from; blank = not set. */
     cardDefaultMode?: string;
     /** Permission a new card starts from; blank = not set. */
@@ -229,26 +173,8 @@ export interface ConfigInput {
     cardDefaultModel?: string;
     /** Reasoning level a new card starts from; blank = not set. */
     cardDefaultReasoningEffort?: string;
-    /** Goal acceptance switch. */
-    goalVerification?: boolean;
-    /** Judge model route for goal acceptance; blank inherits the host default. */
-    goalVerificationModel?: string;
-    /** Judge reasoning effort; blank inherits the host default. */
-    goalVerificationReasoningEffort?: string;
-    /** Ceiling of one judge request of a goal acceptance, in seconds. */
-    goalVerificationCallTimeoutSeconds?: number;
-    /** Total ceiling of one goal acceptance attempt, in seconds. */
-    goalVerificationBudgetSeconds?: number;
 }
 export declare const Config: z<ConfigInput, Config>;
-/** Schema default for the goal-acceptance switch, re-read for hand-built contexts. */
-export declare const DEFAULT_GOAL_VERIFICATION = true;
-/**
- * Schema default for the GLOBAL native-/goal switch, re-read for hand-built
- * contexts. Deliberately false: a deployment that never configured it (and
- * every card written before the option existed) runs plain single turns.
- */
-export declare const DEFAULT_GOAL_RUN = false;
 declare module '@deepseek-ai/cordis' {
     interface Events {
         /**
@@ -274,11 +200,45 @@ declare module '@deepseek-ai/cordis' {
  * @returns the effective field value.
  */
 export declare function readConfigField<T>(field: Volatile<T> | T | undefined, fallback: T): T;
-/** Resolve proxy access without ever placing the token value in plugin config. */
+/**
+ * Resolve proxy access without ever placing the token value in plugin config.
+ *
+ * The forwarded-proxy switch travels as a reader rather than a value: it is
+ * schema-volatile, so the fence must read it when a request arrives instead of
+ * when the routes are registered.
+ * @param config - the resolved plugin config.
+ * @param env - environment holding the proxy token value.
+ * @returns the route access handed to {@link makeTaskBoardRoutes}.
+ */
 export declare function resolveProxyAccess(config: Config | undefined, env?: NodeJS.ProcessEnv): {
     trustedProxyHosts: string[];
     proxyToken?: string;
+    trustForwardedProxy: () => boolean;
 };
+/**
+/**
+ * Schema default for the forwarded-proxy switch, re-read for hand-built
+ * contexts. Deliberately false: a deployment that never configured it keeps
+ * refusing every forwarded request, which is the #1906 fence.
+ */
+export declare const DEFAULT_TRUST_FORWARDED_PROXY = false;
+/**
+ * Resolve the composition's optional `connection` service.
+ *
+ * The service is the Host's own browser-session authority: it fronts every
+ * `/api` request with the Host/Origin fence and the signed `dsh-auth-*` cookie,
+ * which is what a deployment behind a reverse proxy or ingress validates on the
+ * same authority the GUI is served from. The board bridges it instead of
+ * repeating that check, so a proxy request the Host already authenticated is
+ * admitted without a board-specific host allowlist (issue #1930). It is
+ * deliberately resolved like the agent-tool registry rather than injected:
+ * a composition that serves no connection keeps mounting the board on the
+ * pre-existing loopback fence, and one that mounts the service later is picked
+ * up on the next request because the fence asks this resolver each time.
+ * @param ctx - the plugin context.
+ * @returns the trust face, or undefined when this deployment serves none.
+ */
+export declare function resolveConnectionTrust(ctx: Context): TaskBoardConnectionTrust | undefined;
 /** The registry face the agent tools register into. */
 interface AgentToolRegistry {
     register(definition: ToolDefinition): () => void;
@@ -316,45 +276,6 @@ export declare function resolveHostTimers(ctx: Context): HostTimerFace | undefin
  * @returns the Host default as a board permission, or undefined when unreadable.
  */
 export declare function resolveHostDefaultPermission(ctx: Context): TaskPermission | undefined;
-/** The subset of the Agent Teams service this plugin drives. */
-interface AgentTeamsFace {
-    spawnTeammate(caller: unknown, request: {
-        name: string;
-        description: string;
-        prompt: Array<{
-            type: 'text';
-            text: string;
-        }>;
-        context: 'fresh' | 'fork';
-        provider: string;
-        signal: AbortSignal;
-    }): Promise<{
-        member?: {
-            id?: string;
-            phase?: string;
-            error?: string;
-        };
-    }>;
-}
-/**
- * Resolve the optional Agent Teams service. Like the tool registry and the llm
- * runtime, it is deliberately not injected: a deployment without Agent Teams
- * must still mount the whole board and only lose team-mode runs.
- * @param ctx - the plugin context.
- * @returns the service, or undefined when this deployment serves none.
- */
-export declare function resolveAgentTeams(ctx: Context): AgentTeamsFace | undefined;
-/**
- * Build the team dispatcher: the run's Lead session spawns one teammate per
- * subtask through the Agent Teams service, and the teammate's session id is
- * attached to that subtask's execution so the ordinary session monitor settles
- * it. Returns undefined when the deployment serves no Agent Teams service or
- * no live-agent registry, which makes a team run fail closed.
- * @param ctx - the plugin context.
- * @param provider - the continuable-subagent provider for fresh teammates.
- * @returns the dispatcher, or undefined when team runs cannot be served.
- */
-export declare function buildTeamDispatcher(ctx: Context, provider: string): TaskBoardTeamDispatcher | undefined;
 /**
  * Read the optional `llm` service. The board deliberately does not inject it:
  * a deployment without a model must still mount the board, and the parse route
@@ -363,6 +284,28 @@ export declare function buildTeamDispatcher(ctx: Context, provider: string): Tas
  * @returns the llm service, or undefined when this deployment serves none.
  */
 export declare function resolveLlmRuntime(ctx: Context): LlmRuntime | undefined;
+/**
+ * Resolve the optional attachment storage.
+ *
+ * The board does not inject the service: a deployment without one must still
+ * mount the board, and every attachment surface then answers with a typed
+ * "storage unavailable" failure instead of the plugin failing to load.
+ * @param ctx - the plugin context.
+ * @returns the attachment storage, or undefined when this deployment serves none.
+ */
+export declare function resolveAttachmentStore(ctx: Context): TaskBoardAttachmentStore | undefined;
+/**
+ * The model-info reader the image preflight uses.
+ *
+ * It asks the OFFICIAL model service about one exact route. The model catalog
+ * the board already publishes carries no modality information and must not be
+ * used to answer that question: only the model's own declared input
+ * modalities can refuse an image route, and a route whose modalities cannot be
+ * read is UNKNOWN and therefore allowed.
+ * @param ctx - the plugin context.
+ * @returns the reader, or undefined when the deployment serves no model service.
+ */
+export declare function resolveModelInfoReader(ctx: Context): ModelInfoResolver | undefined;
 /**
  * The subset of `sessionController` the board uses to wake a cold persisted
  * session before running a slash command on it (issue #1861).

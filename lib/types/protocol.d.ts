@@ -2,10 +2,12 @@ import type { TaskUpdatePatch } from './core/use-cases/task-update.ts';
 import type { SetSchedulePatch } from './core/use-cases/task-schedule.ts';
 import { type NewTaskInput, type TaskPermission, type TaskRecord, type TaskStatus } from './core/tasks.ts';
 import { type TaskBoardExtensionPayload } from './core/extension.ts';
-import { type ModelCatalogView, type VerificationContract, type VerificationSettings } from './core/verification.ts';
-export declare const TASK_BOARD_SCHEMA_VERSION: 6;
-/** Ledger documents written before v6; loaded once and migrated on startup. */
-export declare const TASK_BOARD_LEGACY_SCHEMA_VERSION: 5;
+import type { ModelCatalogView } from './core/model-catalog.ts';
+export declare const TASK_BOARD_SCHEMA_VERSION: 7;
+/** Ledger documents written before v7; loaded once and migrated on startup. */
+export declare const TASK_BOARD_LEGACY_SCHEMA_VERSION: 6;
+/** Ledger documents written before v6 (the scheduling mode and run budget). */
+export declare const TASK_BOARD_PRE_RUN_BUDGET_SCHEMA_VERSION: 5;
 /** Ledger documents written before v5; migrated through the v5 normalization too. */
 export declare const TASK_BOARD_PRE_ACCEPTANCE_SCHEMA_VERSION: 4;
 /** Ledger documents written before v4; migrated through the v4 normalization too. */
@@ -21,9 +23,10 @@ export declare const TASK_BOARD_OLDEST_SCHEMA_VERSION: 2;
 export declare const TASK_BOARD_ZONE_STAMP_SCHEMA_VERSION: 4;
 /**
  * Every older generation the loader migrates in place. v5 only added the
- * per-execution acceptance block and v6 only added the scheduling mode and run
- * budget, so the migration is the normalization pass that re-validates each
- * row; a document from any listed generation upgrades losslessly.
+ * per-execution acceptance block, v6 only added the scheduling mode and run
+ * budget, and v7 only added the card attachment metadata, so the migration is
+ * the normalization pass that re-validates each row; a document from any
+ * listed generation upgrades losslessly.
  */
 export declare const TASK_BOARD_MIGRATABLE_SCHEMA_VERSIONS: readonly number[];
 export declare const TASK_BOARD_API_PREFIX = "/api/task-board";
@@ -62,19 +65,6 @@ export interface TaskBoardSnapshot {
      */
     maxSubtaskDepth?: number;
     /**
-     * Whether this deployment serves the Agent Teams service, so a task may opt
-     * into team execution (Team Lead session plus one teammate per subtask).
-     */
-    teamRunAvailable?: boolean;
-    /**
-     * Live GLOBAL native-/goal switch. The browser uses it to disable the
-     * task-level option (and explain that the global switch must be turned on
-     * first) WITHOUT rewriting anyone's stored per-task preference; the Host
-     * freezes its own read per execution, so this mirror never governs a run in
-     * flight.
-     */
-    goalRunEnabled?: boolean;
-    /**
      * New-card defaults this deployment configures: what the create dialog opens
      * with, and what the create path fills an omitted target from when the caller
      * opts in (`applyCardDefaults`). A target the board configures nothing for is
@@ -92,18 +82,34 @@ export interface TaskBoardSnapshot {
      * The board forwards them verbatim; it never interprets their shape.
      */
     extensions?: Record<string, unknown>;
+    /**
+     * The attachment limits this deployment enforces, so the browser can refuse
+     * an oversized selection before it uploads anything. The board's own caps
+     * are the ceiling; a deployment whose attachment storage publishes stricter
+     * image limits lowers the bounds it publishes here.
+     */
+    attachmentLimits?: {
+        /** Maximum number of attachments one card may carry. */
+        maxAttachments: number;
+        /** Maximum byte length of one attachment. */
+        maxBytes: number;
+        /** Maximum byte length of all attachments of one card together. */
+        maxTotalBytes: number;
+        /** Maximum number of IMAGES one card may carry (the official per-message budget). */
+        maxImages: number;
+        /** Maximum byte length of one image. */
+        maxImageBytes: number;
+        /** Maximum byte length of all images of one card together (the official per-message budget). */
+        maxMessageImageBytes: number;
+    };
 }
 /**
- * Body of `GET {TASK_BOARD_API_PREFIX}/verification`: the acceptance settings the
- * card edits, the contract they resolve to right now, and the host model catalog
- * the model and reasoning choices come from. Served through the same loopback /
- * authenticated-proxy guard as the rest of the board API, and it carries no
- * credential material — model routes and level ids only.
+ * Body of `GET {TASK_BOARD_API_PREFIX}/model-catalog`: the host model catalog the
+ * board's model and reasoning-level choices come from. Served through the same
+ * loopback / authenticated-proxy guard as the rest of the board API, and it
+ * carries no credential material — model routes and level ids only.
  */
-export interface TaskBoardVerificationOptions {
-    settings: VerificationSettings;
-    /** The RESOLVED contract, so the card can show what the next execution freezes. */
-    contract: VerificationContract;
+export interface TaskBoardModelCatalog {
     catalog: ModelCatalogView;
 }
 /** SSE event frame: revision/scheduler/power only, never the task list. */
@@ -160,11 +166,6 @@ export type TaskBoardAction = {
     kind: 'settle';
     taskId: string;
 }
-/** Clear the acceptance anomalies recorded on a card's open execution (issue #1828). */
- | {
-    kind: 'reset-verification';
-    taskId: string;
-}
 /**
  * Record an outcome an agent OUTSIDE the Host produced (issue #1826).
  *
@@ -189,6 +190,16 @@ export type TaskBoardAction = {
 } | {
     kind: 'rerun';
     taskId: string;
+}
+/**
+ * Re-run an executed card in its own session, carrying rework instructions as
+ * this run's additional input. Every run gate applies exactly as it does to
+ * `rerun`, and the card's frozen content is never rewritten.
+ */
+ | {
+    kind: 'rework';
+    taskId: string;
+    instructions: string;
 } | {
     kind: 'confirm-permission';
     taskId: string;

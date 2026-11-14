@@ -13,10 +13,11 @@
  */
 import type { TaskStore } from './store.ts';
 import { type NewTaskInput, type TaskRecord, type TaskStatus } from './tasks.ts';
+import type { TaskAttachment, TaskAttachmentKind } from './attachment.ts';
 import { type SetSchedulePatch } from './use-cases/task-schedule.ts';
 import { type TaskUpdatePatch } from './use-cases/task-update.ts';
 import type { TaskBoardAction, TaskBoardEventPayload, TaskBoardParseDraft, TaskBoardParseRequest, TaskBoardSnapshot } from '../protocol.ts';
-import type { TaskBoardExtensionActionRequest, TaskBoardVisibilityPredicate } from './extension.ts';
+import type { TaskBoardExtensionActionRequest, TaskBoardGroupingSelector, TaskBoardVisibilityPredicate } from './extension.ts';
 export interface TaskBoardTransport {
     bootstrap(legacy: readonly TaskRecord[]): Promise<TaskBoardSnapshot>;
     state(): Promise<TaskBoardSnapshot>;
@@ -31,6 +32,12 @@ export interface TaskBoardTransport {
      * that cannot parse simply omits it, and the form hides the section.
      */
     parseDraft?(request: TaskBoardParseRequest, signal?: AbortSignal): Promise<TaskBoardParseDraft>;
+    /**
+     * Upload one file or image into the Host's attachment storage. Optional: a
+     * deployment that serves no attachment storage omits it, and the form then
+     * refuses to stage an attachment.
+     */
+    uploadAttachment?(file: File, kind: TaskAttachmentKind): Promise<TaskAttachment>;
 }
 /**
  * The sessions face the controller needs for navigation awareness. The Client
@@ -123,7 +130,7 @@ export interface ExecutionOptionsSnapshot {
  * (revision/scheduler/power); a full snapshot also carries the deployment
  * constants the UI reads (session default permission, subtask depth).
  */
-export type HostMirror = Pick<TaskBoardSnapshot, 'revision' | 'scheduler' | 'power' | 'sessionDefaultPermission' | 'maxSubtaskDepth' | 'teamRunAvailable' | 'goalRunEnabled' | 'cardDefaults' | 'extensions'>;
+export type HostMirror = Pick<TaskBoardSnapshot, 'revision' | 'scheduler' | 'power' | 'sessionDefaultPermission' | 'maxSubtaskDepth' | 'cardDefaults' | 'extensions' | 'attachmentLimits'>;
 /** Immutable controller snapshot for UI subscriptions. */
 export interface ControllerSnapshot {
     tasks: readonly TaskRecord[];
@@ -147,6 +154,8 @@ export interface ControllerSnapshot {
      * hand-built snapshot (tests, a shell-less composition) defaults to visible.
      */
     visibility?: readonly TaskBoardVisibilityPredicate[];
+    /** Provider source-group selectors, in registration order; browser-only functions. */
+    grouping?: readonly TaskBoardGroupingSelector[];
     /** Read-only summaries published by running extensions, keyed by extension id. */
     extensions?: Readonly<Record<string, unknown>>;
 }
@@ -174,6 +183,8 @@ export declare class BoardController {
     private hostState;
     /** Provider visibility predicates (immutable array; replaced on change). */
     private visibility;
+    /** Provider source-group selectors (immutable array; replaced on change). */
+    private grouping;
     private remoteSubscribed;
     private remoteInitialization;
     /** @param deps - store and the sessions navigation face. */
@@ -188,6 +199,8 @@ export declare class BoardController {
      * both changes notify subscribers so the board re-renders.
      */
     registerVisibility(predicate: TaskBoardVisibilityPredicate): () => void;
+    /** Register one source-group selector; registration order breaks ownership ties. */
+    registerGrouping(selector: TaskBoardGroupingSelector): () => void;
     /**
      * Deliver one provider action through the board's same-origin channel. A
      * board without a Host transport (the legacy in-memory path) refuses it.
@@ -279,6 +292,17 @@ export declare class BoardController {
      * phrases every failure for the user, so its message surfaces unchanged.
      */
     parseTaskDraft(request: TaskBoardParseRequest, signal?: AbortSignal): Promise<TaskBoardParseDraft>;
+    /**
+     * Upload one attachment into the Host's attachment storage.
+     *
+     * The form calls this when the card is SAVED, never when a file is picked:
+     * a staged file is a local preview until the card is really saved.
+     * @param file - the picked file.
+     * @param kind - whether the file is stored as an image or verbatim.
+     * @returns the metadata the Host computed, or undefined when this
+     *   deployment serves no attachment storage.
+     */
+    uploadAttachment(file: File, kind: TaskAttachmentKind): Promise<TaskAttachment | undefined>;
     moveTask(id: string, status: TaskStatus): void;
     deleteTask(id: string): void;
     /**
