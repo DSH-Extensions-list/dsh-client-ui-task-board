@@ -1,10 +1,10 @@
 /**
  * Task-board client plugin: wires the framework-free core (controller,
  * execution service, store) to the real client runtime and mounts the two
- * DOM surfaces — the sidebar entry row and the board view in the center
+ * DOM surfaces â€” the sidebar entry row and the board view in the center
  * column.
  *
- * Failure policy: DOM mounting problems are logged, never thrown — the web
+ * Failure policy: DOM mounting problems are logged, never thrown â€” the web
  * shell fails the whole boot when a plugin apply throws, and an external
  * plugin must not take the GUI down.
  */
@@ -34,7 +34,7 @@ export interface SettingsFormBinder {
     /** Bind one family settings namespace. */
     bind<T>(spec: SettingsFormSpec<T>): ConfigForm<T>;
 }
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
     interface LocaleNamespaceMap {
         /** Task-board surface copy. */
         'task-board': TaskBoardKey;
@@ -93,7 +93,7 @@ declare module '@deepseek-ai/cordis' {
     }
 }
 /**
- * Required services (fiber inject waiting — the runtime must be up first).
+ * Required services (fiber inject waiting â€” the runtime must be up first).
  * The generated remote namespaces are not all hard injects: `remote.session`
  * is one, while `remote.agentPresets` is reached through a scoped inject at
  * use time (see mountUi), because the namespace mounts with the official
@@ -126,7 +126,7 @@ export declare function bindSettingsForm(ctx: ClientContext): ConfigForm<TaskBoa
  * profile actually serves, but it answers asynchronously: at plugin activation
  * it usually holds nothing yet. An unanswered mirror therefore binds the
  * aggregate row id rather than guessing among the candidates, and the binding
- * is re-resolved once the mirror answers — see
+ * is re-resolved once the mirror answers â€” see
  * {@link createServedEntryForm}, which owns that rebinding.
  * @param forms - the shared configuration forms service.
  * @returns the entry id to bind before the mirror answers.
