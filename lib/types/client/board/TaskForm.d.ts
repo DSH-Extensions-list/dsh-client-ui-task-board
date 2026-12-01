@@ -37,7 +37,7 @@ export declare function ModalShell({ ariaLabel, title, error, pending, submitLab
  * the same animation pair, and `usePresence` keeps it mounted through the exit
  * leg so collapsing never snaps.
  */
-export declare function CollapsibleSection({ title, summary, defaultOpen, forceOpen, children, }: {
+export declare function CollapsibleSection({ title, summary, defaultOpen, forceOpen, keepMounted, children, }: {
     title: string;
     /** One-line value preview rendered only while the region is collapsed. */
     summary?: string | undefined;
@@ -45,6 +45,8 @@ export declare function CollapsibleSection({ title, summary, defaultOpen, forceO
     defaultOpen?: boolean;
     /** Open regardless of the stored state: an error inside must stay visible. */
     forceOpen?: boolean;
+    /** Keep children mounted while collapsed so provider seats keep their local state. */
+    keepMounted?: boolean;
     children: ReactNode;
 }): import("react").JSX.Element;
 /** Title + description + prompt fields shared by the new and edit task forms. */

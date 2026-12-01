@@ -56,7 +56,7 @@ export declare function attachmentKindOf(file: File): TaskAttachmentKind;
  * The component owns the local staging only: the selection it reports is what
  * the card will carry, and the parent uploads the staged files on save.
  */
-export declare function AttachmentField({ selection, onChange, limits, disabled, onError, }: {
+export declare function AttachmentField({ selection, onChange, limits, disabled, lockedHint, onError, }: {
     /** What the card currently carries and what is staged on top of it. */
     selection: AttachmentSelection;
     /** Receives the new selection after every change. */
@@ -65,6 +65,8 @@ export declare function AttachmentField({ selection, onChange, limits, disabled,
     limits?: AttachmentLimits;
     /** Whether the field refuses new input. */
     disabled?: boolean;
+    /** Replaces the inviting upload hint when the caller locks the field. */
+    lockedHint?: string;
     /** Receives the reason a selection was refused. */
     onError?: (message: string) => void;
 }): import("react").JSX.Element;

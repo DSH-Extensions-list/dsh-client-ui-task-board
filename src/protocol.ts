@@ -99,6 +99,13 @@ export interface TaskBoardSnapshot {
    */
   extensions?: Record<string, unknown>
   /**
+   * Monotonic counter bumped whenever any extension publishes, updates, or
+   * withdraws its summary. Carried on both full snapshots and SSE frames so
+   * browsers refetch `/state` when a provider publishes without touching the
+   * task ledger revision.
+   */
+  extensionsRevision?: number
+  /**
    * The attachment limits this deployment enforces, so the browser can refuse
    * an oversized selection before it uploads anything. The board's own caps
    * are the ceiling; a deployment whose attachment storage publishes stricter
@@ -130,9 +137,10 @@ export interface TaskBoardModelCatalog {
   catalog: ModelCatalogView
 }
 
-/** SSE event frame: revision/scheduler/power only, never the task list. */
+/** SSE event frame: revision/scheduler/power (plus extension summary revision), never the task list. */
 export interface TaskBoardEventPayload {
   revision: number
+  extensionsRevision?: number
   scheduler: TaskBoardSchedulerSnapshot
   power: TaskBoardPowerSnapshot
 }
@@ -188,7 +196,22 @@ export type TaskBoardAction =
    * `cancelled` is deliberately absent: nothing outside a DSH session may
    * claim the Host closed a run, and `running` must stay Host-only.
    */
-  | { kind: 'record-external-outcome'; taskId: string; result: 'succeeded' | 'failed'; initiatedBy: string; summary?: string }
+  | {
+    kind: 'record-external-outcome'
+    taskId: string
+    result: 'succeeded' | 'failed'
+    initiatedBy: string
+    /** Success: stored as the execution summary. Failure: stored as the error text. */
+    summary?: string
+    /** Id the execution record takes, so a handle returned at launch stays valid. */
+    executionId?: string
+    /** Instant the outside run started (ms epoch); the record starts there instead of at settlement. */
+    startedAt?: number
+    /** Failure only: stable machine-readable code. */
+    errorCode?: string
+    /** Failure only: one line on whether and how to retry. */
+    retryHint?: string
+  }
   | { kind: 'set-schedule'; taskId: string; patch: SetSchedulePatch }
   | { kind: 'run'; taskId: string }
   | { kind: 'rerun'; taskId: string }
@@ -306,6 +329,8 @@ function validImportedKnownFields(value: Record<string, unknown>): boolean {
       if (execution.external !== undefined && typeof execution.external !== 'boolean') return false
       if (execution.frozenBy !== undefined && typeof execution.frozenBy !== 'string') return false
       if (execution.frozenAt !== undefined && typeof execution.frozenAt !== 'number') return false
+      if (execution.promptSnapshot !== undefined && typeof execution.promptSnapshot !== 'string') return false
+      if (execution.titleSnapshot !== undefined && typeof execution.titleSnapshot !== 'string') return false
     }
   }
   return true
@@ -335,6 +360,8 @@ function importedTask(value: unknown): TaskRecord | undefined {
       ...(execution.external === true ? { external: true } : {}),
       ...(execution.frozenAt === undefined ? {} : { frozenAt: execution.frozenAt }),
       ...(execution.frozenBy === undefined ? {} : { frozenBy: execution.frozenBy }),
+      ...(execution.promptSnapshot === undefined ? {} : { promptSnapshot: execution.promptSnapshot }),
+      ...(execution.titleSnapshot === undefined ? {} : { titleSnapshot: execution.titleSnapshot }),
     })),
     // The rule was already reconstructed field by field by parseLedger (which
     // is what drops an unknown or malformed field), so the import keeps that
@@ -576,7 +603,7 @@ function parseEnvelopeAction(value: unknown): TaskBoardActionEnvelope | undefine
       }
     }
     case 'record-external-outcome': {
-      if (!exactKeys(action, ['kind', 'taskId', 'result', 'initiatedBy', 'summary'])) return undefined
+      if (!exactKeys(action, ['kind', 'taskId', 'result', 'initiatedBy', 'summary', 'executionId', 'startedAt', 'errorCode', 'retryHint'])) return undefined
       if (taskId === undefined) return undefined
       // Only a real outside verdict is accepted: `running` is Host-only and
       // `cancelled` is the Host's own bookkeeping for a run it closed.
@@ -588,6 +615,13 @@ function parseEnvelopeAction(value: unknown): TaskBoardActionEnvelope | undefine
       if (initiatedBy === '' || initiatedBy.length > EXTERNAL_INITIATOR_MAX_LENGTH) return undefined
       if (action.summary !== undefined && typeof action.summary !== 'string') return undefined
       const summary = typeof action.summary === 'string' ? action.summary.trim().slice(0, EXTERNAL_SUMMARY_MAX_LENGTH) : ''
+      if (action.executionId !== undefined && (typeof action.executionId !== 'string' || action.executionId === '' || action.executionId.length > 128)) return undefined
+      if (action.startedAt !== undefined && (typeof action.startedAt !== 'number' || !Number.isFinite(action.startedAt) || action.startedAt < 0)) return undefined
+      for (const key of ['errorCode', 'retryHint'] as const) {
+        if (action[key] !== undefined && typeof action[key] !== 'string') return undefined
+      }
+      const errorCode = typeof action.errorCode === 'string' ? action.errorCode.trim().slice(0, 64) : ''
+      const retryHint = typeof action.retryHint === 'string' ? action.retryHint.trim().slice(0, EXTERNAL_SUMMARY_MAX_LENGTH) : ''
       return {
         requestId: envelope.requestId,
         action: {
@@ -596,6 +630,10 @@ function parseEnvelopeAction(value: unknown): TaskBoardActionEnvelope | undefine
           result: action.result,
           initiatedBy,
           ...(summary === '' ? {} : { summary }),
+          ...(action.executionId === undefined ? {} : { executionId: action.executionId as string }),
+          ...(action.startedAt === undefined ? {} : { startedAt: action.startedAt as number }),
+          ...(errorCode === '' ? {} : { errorCode }),
+          ...(retryHint === '' ? {} : { retryHint }),
         },
       }
     }

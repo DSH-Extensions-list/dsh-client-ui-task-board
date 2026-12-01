@@ -83,6 +83,13 @@ export interface TaskBoardSnapshot {
      */
     extensions?: Record<string, unknown>;
     /**
+     * Monotonic counter bumped whenever any extension publishes, updates, or
+     * withdraws its summary. Carried on both full snapshots and SSE frames so
+     * browsers refetch `/state` when a provider publishes without touching the
+     * task ledger revision.
+     */
+    extensionsRevision?: number;
+    /**
      * The attachment limits this deployment enforces, so the browser can refuse
      * an oversized selection before it uploads anything. The board's own caps
      * are the ceiling; a deployment whose attachment storage publishes stricter
@@ -112,9 +119,10 @@ export interface TaskBoardSnapshot {
 export interface TaskBoardModelCatalog {
     catalog: ModelCatalogView;
 }
-/** SSE event frame: revision/scheduler/power only, never the task list. */
+/** SSE event frame: revision/scheduler/power (plus extension summary revision), never the task list. */
 export interface TaskBoardEventPayload {
     revision: number;
+    extensionsRevision?: number;
     scheduler: TaskBoardSchedulerSnapshot;
     power: TaskBoardPowerSnapshot;
 }
@@ -179,7 +187,16 @@ export type TaskBoardAction = {
     taskId: string;
     result: 'succeeded' | 'failed';
     initiatedBy: string;
+    /** Success: stored as the execution summary. Failure: stored as the error text. */
     summary?: string;
+    /** Id the execution record takes, so a handle returned at launch stays valid. */
+    executionId?: string;
+    /** Instant the outside run started (ms epoch); the record starts there instead of at settlement. */
+    startedAt?: number;
+    /** Failure only: stable machine-readable code. */
+    errorCode?: string;
+    /** Failure only: one line on whether and how to retry. */
+    retryHint?: string;
 } | {
     kind: 'set-schedule';
     taskId: string;

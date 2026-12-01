@@ -2,8 +2,9 @@
  * New-task modal: title + description + the prompt that execution will send.
  * Creates through the Host and closes only after the Host confirms it.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { BoardController } from '../../core/controller.ts'
+import { isTaskBoardExtensionPayload, type TaskBoardComposeDraftOptions, type TaskBoardExtensionPayload } from '../../core/extension.ts'
 import { resolveCardTargets, type CardTargetSource } from '../../core/card-defaults.ts'
 import { isValidCron, nextRunAtMs } from '../../core/schedule.ts'
 import { parseFreezeRequest } from '../../core/freeze-snapshot.ts'
@@ -21,6 +22,7 @@ import { readParseModelPreference, writeParseModelPreference } from './parse-mod
 import { inheritPresetLabel, presetChoiceRows, presetLabel } from './preset-label.ts'
 import { ReasoningEffortField } from './ReasoningEffortField.tsx'
 import { modelDisplayLabel, reconcileReasoningEffort } from './model-options.ts'
+import { TaskBoardSeatBoundary, useTaskBoardSeats } from '../seats.tsx'
 import css from '../board.module.css'
 
 export interface NewTaskModalProps {
@@ -93,6 +95,40 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
   const [reasoningEffort, setReasoningEffort] = useState(seed.reasoningEffort)
   const inheritedPermission = parentTask === undefined ? undefined : effectiveTaskPermission(parentTask)
   const [reuseSession, setReuseSession] = useState(initialTask?.reuseSession ?? false)
+  // The providers' own create-time configuration. What each of them wants
+  // written into the new card's `integrations` is held in a ref, not in state:
+  // it is read once, when the card is created, so reporting a draft never
+  // re-renders this dialog and the provider's own state stays the one place
+  // that says what it currently shows.
+  const seats = useTaskBoardSeats()
+  const composeDrafts = useRef(new Map<string, TaskBoardExtensionPayload | undefined>())
+  const composeErrors = useRef(new Map<string, string>())
+  const [composeSummaries, setComposeSummaries] = useState<Record<string, string>>({})
+  const [composeError, setComposeError] = useState<string | undefined>(undefined)
+  const [submitAttempt, setSubmitAttempt] = useState(0)
+  // Stable for the life of the dialog: a provider keys its reporting effect on
+  // it, so it must not change identity on every render.
+  const contribute = useCallback((extensionId: string, payload: TaskBoardExtensionPayload | undefined, options?: TaskBoardComposeDraftOptions): void => {
+    composeDrafts.current.set(extensionId, payload)
+    const nextError = options?.error?.trim()
+    if (nextError !== undefined && nextError !== '') composeErrors.current.set(extensionId, nextError)
+    else composeErrors.current.delete(extensionId)
+    if (composeErrors.current.size === 0) {
+      setComposeError(prev => {
+        if (prev !== undefined) setError(current => (current === prev ? undefined : current))
+        return undefined
+      })
+    }
+    const nextSummary = options?.summary?.trim() ?? ''
+    setComposeSummaries(current => {
+      const prev = current[extensionId] ?? ''
+      if (prev === nextSummary) return current
+      const next = { ...current }
+      if (nextSummary === '') delete next[extensionId]
+      else next[extensionId] = nextSummary
+      return next
+    })
+  }, [])
   const [scheduleEnabled, setScheduleEnabled] = useState(initialTask?.schedule?.enabled ?? false)
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(initialTask?.schedule?.mode ?? 'cron')
   const [scheduleCron, setScheduleCron] = useState(initialTask?.schedule?.cron ?? '')
@@ -241,6 +277,27 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
     // Blank rows never reach the wire: the protocol rejects a tag with an
     // empty name, and an empty list is expressed by omitting the field.
     const tagList = cleanTags(tags)
+    setSubmitAttempt(count => count + 1)
+    const blockingError = [...composeErrors.current.values()][0]
+    if (blockingError !== undefined) {
+      setComposeError(blockingError)
+      setError(blockingError)
+      return
+    }
+    setComposeError(undefined)
+    // What the providers reported for THIS card, through the board's own payload
+    // gate: one unusable entry is dropped and named, never allowed to stop the
+    // create, and a dialog no provider feeds sends no `integrations` key at all
+    // so its create input is the one it always sent.
+    const integrations: Record<string, TaskBoardExtensionPayload> = {}
+    for (const [extensionId, draft] of composeDrafts.current) {
+      if (draft === undefined) continue
+      if (!isTaskBoardExtensionPayload(draft)) {
+        console.warn(`[dsh-task-board] dropped the ${extensionId} new-card draft: not an extension payload, or over the size limit`)
+        continue
+      }
+      integrations[extensionId] = draft
+    }
     setPending(true)
     // The staged files are uploaded NOW, because the card is being saved: the
     // upload is what turns a local file into a stored object the card can
@@ -277,6 +334,7 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
       ...(model === '' ? {} : { model }),
       ...(reasoningEffort === '' ? {} : { reasoningEffort }),
       ...(reuseSession ? { reuseSession: true } : {}),
+      ...(Object.keys(integrations).length === 0 ? {} : { integrations }),
       ...(tagList.length > 0 ? { tags: tagList } : {}),
       ...(attachments.persisted.length + uploaded.length > 0
         // The storage is content-addressed: the same content uploaded twice
@@ -387,7 +445,19 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
     : t('new.summary.attachmentCount', { count: String(attachmentCount) })
   const tagCount = cleanTags(tags).length
   const labelsSummary = tagCount === 0 ? t('new.summary.none') : t('new.summary.labelCount', { count: String(tagCount) })
-  const runSummary = reuseSession ? t('exec.reuseSession') : t('new.summary.none')
+  const runSummaryParts = [
+    ...(reuseSession ? [t('exec.reuseSession')] : []),
+    ...Object.values(composeSummaries),
+  ]
+  const runSummary = runSummaryParts.length > 0 ? runSummaryParts.join(' · ') : t('new.summary.none')
+  // What the registered providers contribute to this dialog, read once so the
+  // run region can tell a deployment without a provider (nothing to wrap) from
+  // one that registered rows here.
+  const composeSeat = seats.composeSection({
+    contribute,
+    ...(initialTask?.integrations === undefined ? {} : { initialIntegrations: initialTask.integrations }),
+    submitAttempt,
+  })
   const handoverSummary = freezeText.trim() !== '' || handoverText.trim() !== ''
     ? t('new.summary.filled')
     : t('new.summary.none')
@@ -609,7 +679,13 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
         />
       </CollapsibleSection>
 
-      <CollapsibleSection title={t('new.section.run')} summary={runSummary}>
+      <CollapsibleSection
+        title={t('new.section.run')}
+        summary={runSummary}
+        defaultOpen={initialTask?.integrations !== undefined && Object.keys(initialTask.integrations).length > 0 && composeSeat !== null && composeSeat !== undefined}
+        forceOpen={composeError !== undefined}
+        keepMounted={composeSeat !== null && composeSeat !== undefined}
+      >
         <label className={css.scheduleToggle}>
           <input
             type="checkbox"
@@ -619,6 +695,15 @@ export function NewTaskModal({ controller, onClose, initialTask, defaultWorkspac
           <span>{t('exec.reuseSession')}</span>
         </label>
         <p className={css.detailText}>{t('exec.reuseSessionHint')}</p>
+        {/* A provider's own create-time configuration belongs in the region
+            that decides how this card runs, so its rows read after the run
+            switches instead of opening a region of the board's own. A page
+            whose providers register nothing renders nothing extra, and one
+            provider that throws while rendering is isolated here rather than
+            taking the dialog's other fields with it. */}
+        {composeSeat !== null && composeSeat !== undefined && (
+          <TaskBoardSeatBoundary>{composeSeat}</TaskBoardSeatBoundary>
+        )}
       </CollapsibleSection>
 
       <CollapsibleSection

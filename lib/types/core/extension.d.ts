@@ -28,6 +28,12 @@ export declare const TASK_BOARD_DETAIL_SECTION = "task-board.detail.section";
 export declare const TASK_BOARD_SETTINGS_SECTION = "task-board.settings.section";
 /** Child seat a provider registers its card decoration into. */
 export declare const TASK_BOARD_CARD_DECORATION = "task-board.card.decoration";
+/**
+ * Child seat a provider registers its new-card section into: its own
+ * create-time configuration, rendered inside the create dialog's execution
+ * settings, whose draft the board stores on the card it creates.
+ */
+export declare const TASK_BOARD_COMPOSE_SECTION = "task-board.compose.section";
 /** Every child seat the board declares for extensions, in render order. */
 export declare const TASK_BOARD_EXTENSION_SEATS: readonly string[];
 /**
@@ -195,6 +201,87 @@ export interface TaskBoardSessionsFace {
      */
     followUp(taskId: string, text: string): Promise<void>;
 }
+/**
+ * Why the board is opening a run. The four entries reach the launch path from
+ * different places and a provider may want to answer only some of them: the
+ * board's own run action ({@link 'manual'}), a settled card sent back to run
+ * again ({@link 'rerun'}), an armed schedule ({@link 'schedule'}), and the
+ * `task_board_run` model-visible tool ({@link 'tool'}).
+ *
+ * A rework arrives as `manual`: it is the same human entry point, opening a
+ * run in the card's own conversation rather than a fresh one.
+ */
+export type TaskBoardLaunchTrigger = 'manual' | 'rerun' | 'schedule' | 'tool';
+/** Context of one launch the board is about to open. */
+export interface TaskBoardLaunchContext {
+    /** Which entry asked for this run. */
+    trigger: TaskBoardLaunchTrigger;
+}
+/**
+ * What a launch handler decided for one run.
+ *
+ * `local` keeps the board's own execution and only adds context, so a provider
+ * that runs a card through an ordinary session (a session told to drive
+ * something else, for instance) reads exactly the launch the board would have
+ * made. `external` hands the whole run to the provider: the board opens no
+ * session and writes no execution record.
+ */
+export type TaskBoardLaunchDecision = 
+/**
+ * Run the card locally through the board's own session, with `promptPreamble`
+ * injected ahead of the card's prompt on the same path the board's tag
+ * prompts take. A blank preamble injects nothing.
+ */
+{
+    kind: 'local';
+    promptPreamble?: string;
+}
+/**
+ * The provider takes this run over. The board creates no session and records
+ * no execution; it only moves the card into the running column, which is
+ * already the board's own way of saying work is under way outside a Host-run
+ * session. The provider closes the card through the existing
+ * `record-external-outcome` action once its own run settles.
+ */
+ | {
+    kind: 'external';
+}
+/**
+ * The provider refuses this run. The board opens nothing, writes nothing and
+ * answers the caller with `code: reason`, so a second run request against a
+ * card the provider already holds is an explicit refusal rather than a
+ * silent overwrite. A scheduled occurrence is skipped instead of thrown.
+ */
+ | {
+    kind: 'refuse';
+    code: string;
+    reason: string;
+};
+/**
+ * Decide whether one launch belongs to the provider, and how it runs.
+ * @param task - the card about to run.
+ * @param context - which entry asked for this run.
+ * @returns a decision, or undefined to leave the run to the board unchanged.
+ */
+export type TaskBoardLaunchHandler = (task: TaskRecord, context: TaskBoardLaunchContext) => TaskBoardLaunchDecision | undefined;
+/**
+ * Launch interception: the seam through which a provider takes a run over.
+ *
+ * The board consults the registered handlers at its single launch gate — before
+ * any session exists and before any execution record is written — for every
+ * trigger. Handlers run in registration order and the first one that answers
+ * anything other than undefined decides that launch. A handler that throws is
+ * isolated and treated as undefined, so a broken provider costs one run's
+ * interception and never the launch itself.
+ */
+export interface TaskBoardLaunchFace {
+    /**
+     * Register one launch handler. The returned disposer unregisters it, and the
+     * handler is released with the extension's own stop, so a switched-off
+     * provider is never consulted.
+     */
+    intercept(handler: TaskBoardLaunchHandler): () => void;
+}
 /** Storage face for one extension's own payload on a task. */
 export interface TaskBoardIntegrationFace {
     /** Read this extension's payload, or undefined when the task carries none. */
@@ -247,6 +334,14 @@ export interface TaskBoardExtensionHost {
      * probes the face and keeps working against a board that serves none.
      */
     sessions?: TaskBoardSessionsFace;
+    /**
+     * Launch interception: the provider decides, per run, whether the board's own
+     * session launches it or whether this provider takes the run over. Optional
+     * on the same terms as {@link TaskBoardExtensionHost.sessions} — the API
+     * version stays 1, so a provider probes the face before using it, and a board
+     * that serves no launch gate keeps launching every card itself.
+     */
+    launch?: TaskBoardLaunchFace;
     integration: TaskBoardIntegrationFace;
     events: TaskBoardEventFace;
     /**
@@ -271,6 +366,20 @@ export interface TaskBoardExtension {
     stop?(): void;
     /** Route one dispatched action; the returned value goes back to the dispatcher. */
     handleAction?(request: TaskBoardExtensionActionRequest): unknown | Promise<unknown>;
+    /**
+     * Model-facing summary of one card this provider owns, merged into the card
+     * the `task_board_get` / `task_board_list` tools return under `remote`. An
+     * object may carry `localPermission: false` to say the board's local session
+     * permission gate does not apply to the card, which drops `permissionPending`
+     * from the tool output. Optional: the API version stays 1.
+     */
+    describeTask?(task: TaskRecord): Record<string, unknown> | undefined;
+    /**
+     * The handle of the run the provider took over for `taskId`, read right after
+     * `task_board_run` so the caller gets identifiers instead of an empty list.
+     * Optional on the same terms as {@link TaskBoardExtension.describeTask}.
+     */
+    describeRun?(taskId: string): Record<string, unknown> | undefined;
 }
 /** Board mirror an extension's browser half observes. */
 export interface TaskBoardClientMirror {
@@ -280,6 +389,19 @@ export interface TaskBoardClientMirror {
     tasks: readonly TaskRecord[];
     /** Published extension summaries, keyed by extension id (opaque to the board). */
     extensions: Readonly<Record<string, unknown>>;
+    /**
+     * Whether at least one authoritative Host snapshot has arrived in this page.
+     * Absent on older boards or test mirrors; false while `/bootstrap` is still
+     * in flight, so providers do not misread an initial empty `{}` as unmounted.
+     */
+    hydrated?: boolean;
+    /** Local workspaces registered in the runtime, for provider workspace pickers. */
+    workspaces?: readonly {
+        workspaceId: string;
+        title: string;
+    }[];
+    /** Last Host transport refusal message (e.g. a refused extension action), when any. */
+    lastError?: string;
 }
 /** Whether a task should be shown on the board; false hides it. */
 export type TaskBoardVisibilityPredicate = (task: TaskRecord) => boolean;
@@ -325,6 +447,38 @@ export interface TaskBoardSettingsSectionProps {
 export interface TaskBoardCardDecorationProps {
     task: TaskRecord;
 }
+/** Optional metadata a provider reports alongside its new-card draft. */
+export interface TaskBoardComposeDraftOptions {
+    /** One-line label included in the collapsed Run Mode summary. */
+    summary?: string;
+    /**
+     * Validation blocker message: while non-empty, the create dialog refuses to
+     * submit or run locally and forces the Run Mode section open.
+     */
+    error?: string;
+}
+/** Owner props of the new-card compose seat. */
+export interface TaskBoardComposeSectionProps {
+    /**
+     * Report the draft this provider wants written into the new card's
+     * `integrations` under `extensionId` — that is, what the board stores when
+     * the create dialog is submitted. The id is the provider's own extension id,
+     * the same key its payload lives under on every other card; a later call for
+     * the same id replaces the earlier draft instead of merging with it, and
+     * `undefined` withdraws it, so a provider that clears its picker leaves no
+     * entry behind. The draft stands until the dialog submits or its provider
+     * replaces or withdraws it, because collapsing the region that holds the seat
+     * must never discard a choice already made. The board never interprets the
+     * payload: a draft that is not a plain JSON object or that exceeds
+     * {@link TASK_BOARD_PAYLOAD_LIMIT_BYTES} is dropped from the card being
+     * created and named in one warning, and the create itself still happens.
+     */
+    contribute(extensionId: string, payload: TaskBoardExtensionPayload | undefined, options?: TaskBoardComposeDraftOptions): void;
+    /** Initial integrations of the source card when duplicating an existing card. */
+    initialIntegrations?: Readonly<Record<string, unknown>>;
+    /** Incremented each time the user submits the dialog, so providers can reveal untouched field errors. */
+    submitAttempt?: number;
+}
 /**
  * Host-half service face published under {@link TASK_BOARD_SERVICE_NAME}. A
  * provider package's host half resolves this from the shared cordis service
@@ -357,8 +511,13 @@ export interface TaskBoardHostFace {
      * retries one envelope does not apply it twice. Refusals are the ledger's:
      * they throw with the Host's own text, which is why this face adds no code
      * table of its own.
+     *
+     * `trigger` says which entry asked for a run, when the caller knows better
+     * than the board's default: the `task_board_run` tool passes `tool` so a
+     * launch handler can tell an agent's run from a person's. Only a `run` action
+     * reads it — `rerun`, `rework` and the human run path are their own triggers.
      */
-    apply(requestId: string, action: TaskBoardAction, initiator?: string): TaskBoardSnapshot | Promise<TaskBoardSnapshot>;
+    apply(requestId: string, action: TaskBoardAction, initiator?: string, trigger?: TaskBoardLaunchTrigger): TaskBoardSnapshot | Promise<TaskBoardSnapshot>;
     /**
      * Follow the board's change notifications. The listener receives no payload —
      * a consumer that needs the state reads {@link snapshot} — and the returned

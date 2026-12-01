@@ -2,6 +2,7 @@ import { type ExecutionOutcome, type ExecutionRecord, type ExecutionSummary, typ
 import type { CardDefaults } from './core/card-defaults.ts';
 import { type TaskBoardAction, type TaskBoardSchedulerSnapshot } from './protocol.ts';
 import { type TaskPermission } from './core/handover.ts';
+import type { TaskBoardLaunchHandler, TaskBoardLaunchTrigger } from './core/extension.ts';
 export interface LedgerState {
     revision: number;
     tasks: TaskRecord[];
@@ -10,6 +11,11 @@ export interface LedgerState {
 export interface OpenedRun {
     task: TaskRecord;
     execution: ExecutionRecord;
+    /**
+     * The prompt preamble the launch gate asked for, injected ahead of the card's
+     * own prompt text. Present only when a provider answered `local` with one.
+     */
+    promptPreamble?: string;
 }
 /**
  * Prefix of the `initiatedBy` an inherited descendant verdict carries. The Host
@@ -90,6 +96,15 @@ export type PowerShellProbe = (script: string, timeoutMs: number) => string | un
  */
 export declare function win32StartTimeMs(pid: number, probe?: PowerShellProbe): number | undefined;
 /**
+ * The process identity reads the lock decision depends on. Injectable so the
+ * unprobeable-identity branch is testable on every platform without a real
+ * PowerShell/CIM round trip.
+ */
+export interface LockProcessProbe {
+    isAlive(pid: number): boolean;
+    startTimeMs(pid: number): number | undefined;
+}
+/**
  * Repair parent links after a load or an import: a link whose parent row is
  * missing, cyclic, or names an archived parent while the child is on board is
  * dropped (the task becomes a root) instead of dropping the task. A chain
@@ -106,6 +121,10 @@ export declare class HostTaskLedger {
     private readonly requestCache;
     private readonly lockToken;
     private lockFd;
+    private lockHeartbeat;
+    private readonly processProbe;
+    /** Warning sink; defaults to console.warn, tests inject a collector. */
+    private readonly warn;
     readonly file: string;
     readonly lockFile: string;
     /** Small sidecar for the 30 s scheduler heartbeat (lastTickAt only). */
@@ -134,12 +153,25 @@ export declare class HostTaskLedger {
     private readonly spendBudget;
     /** Today's measured spend in tokens, or undefined when nothing can be measured. */
     private readonly spendUsed;
+    /**
+     * The board's launch gate, or undefined when no consumer is attached.
+     *
+     * The ledger is where every run is opened — the run actions, a due schedule,
+     * the run tool, a rework all arrive here — so this is the one point a run can
+     * be handed to someone else before an execution record exists. Installed by
+     * the Host service after construction, because the gate belongs to the
+     * extension registry that is built around this ledger.
+     */
+    private launchGate;
     constructor(dir?: string, now?: () => number, options?: {
         sessionDefaultPermission?: TaskPermission | (() => TaskPermission);
         maxSubtaskDepth?: number;
         cardDefaults?: () => CardDefaults;
         spendBudgetTokens?: () => number;
         spendUsedToday?: (now: number) => number | undefined;
+        processProbe?: LockProcessProbe;
+        warn?: (message: string) => void;
+        launchGate?: TaskBoardLaunchHandler;
     });
     /** Current subtask depth limit (1..3). */
     get maxSubtaskDepth(): number;
@@ -149,6 +181,16 @@ export declare class HostTaskLedger {
      * changed nothing emits nothing.
      */
     setMaxSubtaskDepth(depth: number): void;
+    /**
+     * Install the launch gate, or remove it with undefined.
+     *
+     * The Host service owns it: the board's extension registry is built around
+     * this ledger, so the gate is attached once that registry exists. A ledger
+     * with no gate — every ledger a test drives on its own — opens every run
+     * itself, exactly as it did before the seam existed.
+     * @param gate - the gate to consult before a run opens, or undefined.
+     */
+    setLaunchGate(gate: TaskBoardLaunchHandler | undefined): void;
     /** Remove leftover *.tmp-* files from previous crashes or interrupted writes. */
     private cleanStaleTemporaryFiles;
     /** Revision + scheduler without any task cloning; feeds the SSE event frame. */
@@ -177,11 +219,36 @@ export declare class HostTaskLedger {
     /** Return value-only references for schedules due at the supplied Host time. */
     dueSchedules(now: number): DueScheduleReference[];
     subscribe(listener: () => void): () => void;
+    /**
+     * Refresh the lock's mtime so a later start can distinguish a live owner from
+     * a hard-kill leftover without reading the process identity (issue #2061).
+     * Best-effort: a failed beat only ages the lock, and a record that no longer
+     * carries this owner's token stops the heartbeat instead of beating for
+     * whoever holds the lock now.
+     */
+    renewLock(): void;
+    private startLockHeartbeat;
+    private stopLockHeartbeat;
     dispose(): void;
-    applyRequest(requestId: string, action: TaskBoardAction, initiator?: string): {
+    applyRequest(requestId: string, action: TaskBoardAction, initiator?: string, trigger?: TaskBoardLaunchTrigger): {
         state: LedgerState;
         runs?: OpenedRun[];
     };
+    /**
+     * Open the run one due occurrence produced, with the occurrence's own progress
+     * written in the same commit.
+     *
+     * The occurrence is spent either way: a launch gate that hands the run to a
+     * provider still consumed this trigger, so the rule's budget advances here
+     * exactly as it does for a run the Host opens itself. A call that opened
+     * nothing commits the progress it recorded on its own, because the fire path
+     * has no other commit behind it.
+     * @param task - the card whose rule fired.
+     * @param triggeredAt - the instant the occurrence came due.
+     * @param progress - the rule's advance, recorded atomically with the launch.
+     * @returns the executions the occurrence opened.
+     */
+    private scheduledRun;
     /**
      * Open the one run a due schedule triggers: an empty array means nothing ran
      * (already running, a card whose elevated permission is still unconfirmed, a
@@ -325,6 +392,15 @@ export declare class HostTaskLedger {
      * subagents inside this session), and the group id is what later lets the
      * settlement fold a HISTORICAL multi-member group it opened before this
      * behavior changed.
+     *
+     * This is also the launch gate: every entry that opens a run — the run and
+     * rerun actions, a due schedule, the run tool, a rework — arrives here, which
+     * makes it the only point where a provider can take a run over before an
+     * execution record exists and before any session can be created. A gate that
+     * answers `external` writes the running column instead of an execution and
+     * nothing else: no session, no run record, no settlement. A gate that answers
+     * `local` runs the card exactly as it would have, carrying the preamble the
+     * provider asked for to the prompt.
      * @param root - the task the user ran.
      * @param now - clock instant (ms epoch).
      * @param initiator - the DSH session that asked for the run (audit only).
@@ -334,6 +410,7 @@ export declare class HostTaskLedger {
      *   atomic commit that opened the execution.
      * @param rework - the reviewer's instructions, when this run redoes previous
      *   work; recorded on the execution it opens.
+     * @param trigger - which entry asked for this run, handed to the gate.
      */
     private startRun;
     /**
@@ -420,5 +497,13 @@ export declare class HostTaskLedger {
     private writeSchedulerSidecar;
     private commit;
     private notify;
+    /**
+     * Move an unidentifiable, heartbeat-aged lock aside instead of deleting it:
+     * the record is the only evidence of which process held the ledger, and the
+     * takeover is a judgment call an operator may need to audit (issue #2061).
+     * A refused rename falls back to removal, because the takeover itself must
+     * not depend on the filesystem allowing the rename.
+     */
+    private quarantineOrphanLock;
     private acquireLock;
 }

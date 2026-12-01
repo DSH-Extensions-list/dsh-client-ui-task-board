@@ -31,7 +31,7 @@ export declare function TaskBoardPanelIcon({ size }: {
  */
 export declare function TaskBoardPanel({ controller, renderSlot }: {
     controller: BoardController;
-    /** Child-slot renderer the registration declares (detail + card decoration). */
+    /** Child-slot renderer the registration declares (detail, card decoration, new-card section). */
     renderSlot?: SlotRenderBinding;
 }): ReactNode;
 /**

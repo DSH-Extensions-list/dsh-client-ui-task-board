@@ -21,9 +21,15 @@ export declare const TASK_BOARD_PROXY_TOKEN_HEADER = "x-dsh-task-board-proxy-tok
  * import.
  */
 export interface TaskBoardConnectionTrust {
-    requestRejection(request: {
+    requestRejection?(request: {
         readonly headers: IncomingMessage['headers'];
     }): 401 | 403 | undefined;
+    admit?(request: {
+        readonly headers: IncomingMessage['headers'];
+    }): {
+        readonly peer?: unknown;
+        readonly rejection?: 401 | 403;
+    };
 }
 /** Optional authenticated reverse-proxy access layered over the loopback default. */
 export interface TaskBoardRouteAccess {

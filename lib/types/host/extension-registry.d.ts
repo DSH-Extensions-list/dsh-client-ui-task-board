@@ -12,7 +12,8 @@
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { HostTaskLedger } from '../host-ledger.ts';
 import type { TaskBoardAction, TaskBoardSnapshot } from '../protocol.ts';
-import { type TaskBoardExecutionSettledEvent, type TaskBoardExtension, type TaskBoardExtensionActionRequest, type TaskBoardExtensionPayload, type TaskBoardStatusChangedEvent, type TaskBoardTaskDeletedEvent } from '../core/extension.ts';
+import { type TaskBoardExecutionSettledEvent, type TaskBoardExtension, type TaskBoardExtensionActionRequest, type TaskBoardExtensionPayload, type TaskBoardLaunchContext, type TaskBoardLaunchDecision, type TaskBoardStatusChangedEvent, type TaskBoardTaskDeletedEvent } from '../core/extension.ts';
+import { type TaskRecord } from '../core/tasks.ts';
 /** Diagnosable refusal raised by the registry and the capability face. */
 export declare class TaskBoardExtensionError extends Error {
     readonly code: string;
@@ -52,6 +53,8 @@ export interface TaskBoardExtensionRegistryOptions {
     rework?: TaskBoardReworkApplier;
     /** Resolve the deployment's tool registry; absent loses the tool surface only. */
     toolRegistry?: () => TaskBoardExtensionToolRegistry | undefined;
+    /** Notified whenever a provider publishes, changes, or withdraws its summary. */
+    onPublished?: () => void;
     now?: () => number;
     uuid?: () => string;
     logger?: TaskBoardExtensionLogger;
@@ -66,10 +69,14 @@ export declare class TaskBoardExtensionRegistry {
     private readonly uuid;
     private readonly logger;
     private toolResolver;
+    private readonly onPublished;
+    private publishedVersionCounter;
     /** Board master switch (enabled config); providers start only while it is on. */
     private boardEnabled;
     private disposed;
     constructor(options: TaskBoardExtensionRegistryOptions);
+    /** Monotonic revision of the published extension summaries map. */
+    get publishedRevision(): number;
     /**
      * Pin (or replace) the deployment's tool registry. A registry that appears
      * after a provider started is picked up here, which is what keeps the tool
@@ -96,6 +103,30 @@ export declare class TaskBoardExtensionRegistry {
      * unknown, currently gated off, or does not implement the action.
      */
     handleAction(request: TaskBoardExtensionActionRequest): Promise<unknown>;
+    /**
+     * The board's single launch gate: ask every running provider whether this run
+     * is theirs.
+     *
+     * Consulted by the ledger at the one point every trigger passes — before a
+     * session exists and before an execution record is written — so the order
+     * here is the only ordering a provider can observe: registration order, first
+     * decision wins. A handler that throws is isolated and treated as "not mine",
+     * exactly as if it had answered undefined, because a provider's bug must cost
+     * its own interception and never the launch. Without a registered handler
+     * this answers nothing at all and the launch path is untouched.
+     * @param task - the card about to run.
+     * @param context - which entry asked for this run.
+     * @returns the first decision a running provider made, or undefined.
+     */
+    interceptLaunch(task: TaskRecord, context: TaskBoardLaunchContext): TaskBoardLaunchDecision | undefined;
+    /**
+     * What the running providers say about one card, keyed by extension id.
+     * Isolated per provider: a throw drops that provider's entry only.
+     */
+    describeTask(task: TaskRecord): Record<string, Record<string, unknown>> | undefined;
+    /** The run handle a running provider holds for one card, keyed by extension id. */
+    describeRun(taskId: string): Record<string, Record<string, unknown>> | undefined;
+    private describe;
     /** Published summaries of currently running providers, keyed by extension id. */
     published(): Record<string, TaskBoardExtensionPayload>;
     /** Fan a status change out to every running provider, isolated per callback. */
@@ -147,5 +178,11 @@ export declare class TaskBoardExtensionRegistry {
     private linkedTasks;
     private writeIntegration;
     private publish;
+    /**
+     * Hold one launch handler for a running provider. The handler is dropped when
+     * the provider stops or is unregistered, so the disposer only has to cover the
+     * provider's own early withdrawal.
+     */
+    private addLaunchHandler;
     private registerTool;
 }

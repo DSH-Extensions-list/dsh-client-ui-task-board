@@ -24,8 +24,11 @@ export type ExecutionOutcome = 'succeeded' | 'failed' | 'cancelled';
 export interface ExecutionSummary {
     /** Last assistant message text of the run, bounded by {@link EXECUTION_SUMMARY_LIMIT}. */
     text: string;
-    /** Seq of the session event that text came from; absent text has no seq either. */
-    seq: number;
+    /**
+     * Seq of the session event that text came from. Absent on an external run's
+     * conclusion, which was never read out of a Host session.
+     */
+    seq?: number;
 }
 /**
  * Upper bound of one recorded summary, in characters. The ledger stores a
@@ -62,8 +65,16 @@ export interface ExecutionRecord {
     endedAt: number | undefined;
     /** Outcome once settled. */
     result: ExecutionOutcome | undefined;
-    /** Human failure text when the run failed (prompt rejection or agent error). */
+    /**
+     * Human failure text when the run failed (prompt rejection or agent error).
+     * Only a failure writes it: an external run's success conclusion rides
+     * {@link ExecutionRecord.summary}.
+     */
     error: string | undefined;
+    /** Stable machine-readable failure code a provider reported with the verdict. */
+    errorCode?: string;
+    /** One line telling the caller whether and how to retry a failed external run. */
+    retryHint?: string;
     /**
      * Session id of the DSH session that issued the run/rerun action (issue #6
      * audit origin). Client-asserted, not a trust boundary; absent when the run
@@ -96,6 +107,15 @@ export interface ExecutionRecord {
     frozenAt?: number;
     /** Freeze source session captured from the card snapshot when the run opened. */
     frozenBy?: string;
+    /**
+     * The prompt this execution was opened with, captured at run start. The
+     * card's prompt stays editable between runs; this snapshot — not the live
+     * field — is the record of what actually ran. Absent on executions recorded
+     * before snapshots were introduced.
+     */
+    promptSnapshot?: string;
+    /** Title captured alongside {@link promptSnapshot} when the run opened. */
+    titleSnapshot?: string;
     /**
      * Cascade run group shared by the parent execution and every descendant
      * execution one run request opened. Absent on a plain single-task run.
@@ -381,8 +401,8 @@ export interface TaskRecord {
      * Whether later executions continue in the previous execution's session
      * (issue #1419) instead of minting a fresh conversation per run. Absent or
      * false keeps the historical one-session-per-execution behavior; the reuse
-     * itself only happens when that session is idle and still present (see
-     * {@link reusableSessionId}).
+     * itself only happens when that session is idle, still present, and not
+     * archived (issue #2068; see {@link reusableSessionId}).
      */
     reuseSession?: boolean;
     /**

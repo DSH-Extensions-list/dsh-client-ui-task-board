@@ -4,9 +4,9 @@ import { HostExecutionRunner, type GatewayPeer, type SessionCommandDispatcher, t
 import { PowerInhibitor } from './power-inhibitor.ts';
 import { type TaskBoardAction, type TaskBoardEventPayload, type TaskBoardSnapshot } from './protocol.ts';
 import type { CardDefaults } from './core/card-defaults.ts';
-import { TaskBoardExtensionRegistry } from './host/extension-registry.ts';
-import type { TaskBoardExtension } from './core/extension.ts';
-import { type ScheduleMode } from './core/tasks.ts';
+import { TaskBoardExtensionRegistry, type TaskBoardExtensionLogger } from './host/extension-registry.ts';
+import type { TaskBoardExtension, TaskBoardLaunchTrigger } from './core/extension.ts';
+import { type ScheduleMode, type TaskRecord } from './core/tasks.ts';
 import type { ModelCatalogView } from './core/model-catalog.ts';
 import type { TaskPermission } from './core/handover.ts';
 import { type ModelInfoResolver, type TaskBoardAttachmentStore } from './host/attachments.ts';
@@ -170,6 +170,13 @@ export declare class TaskBoardHostService {
          * Absent means "not proven legacy", which keeps the force exactly as it is.
          */
         legacyAgentTeams?: () => boolean;
+        /**
+         * Logging seat the extension registry writes to. Absent keeps the process
+         * console, which is what a deployment without an opinion wants; a
+         * deployment (or a test) that collects the board's own warnings and errors
+         * injects its own.
+         */
+        extensionLogger?: TaskBoardExtensionLogger;
     });
     start(): void;
     /**
@@ -197,6 +204,10 @@ export declare class TaskBoardHostService {
      * disposer releases it (its stored data stays).
      */
     registerExtension(extension: TaskBoardExtension): () => void;
+    /** What running providers say about one card, for the model-facing tools. */
+    describeTask(task: TaskRecord): Record<string, Record<string, unknown>> | undefined;
+    /** The run handle a running provider holds for one card, for `task_board_run`. */
+    describeRun(taskId: string): Record<string, Record<string, unknown>> | undefined;
     /**
      * The host model catalog the settings card's model and reasoning-level
      * choices come from.
@@ -247,11 +258,11 @@ export declare class TaskBoardHostService {
     private verifyActionAttachments;
     apply(requestId: string, action: Extract<TaskBoardAction, {
         kind: 'extension-action';
-    }>, initiator?: string): Promise<TaskBoardSnapshot>;
+    }>, initiator?: string, trigger?: TaskBoardLaunchTrigger): Promise<TaskBoardSnapshot>;
     apply(requestId: string, action: Exclude<TaskBoardAction, {
         kind: 'extension-action';
-    }>, initiator?: string): TaskBoardSnapshot;
-    apply(requestId: string, action: TaskBoardAction, initiator?: string): TaskBoardSnapshot | Promise<TaskBoardSnapshot>;
+    }>, initiator?: string, trigger?: TaskBoardLaunchTrigger): TaskBoardSnapshot;
+    apply(requestId: string, action: TaskBoardAction, initiator?: string, trigger?: TaskBoardLaunchTrigger): TaskBoardSnapshot | Promise<TaskBoardSnapshot>;
     /**
      * Apply one board-owned action with every gate intact. Provider capability
      * calls and the same-origin wire both land here, so the two surfaces can
@@ -312,19 +323,57 @@ export declare class TaskBoardHostService {
     /**
      * The session a run may continue in, for a card that opted into reuse
      * (issue #1419). Reuse requires positive evidence that the previous session
-     * is present and idle, and that evidence must be read for THIS launch: an
-     * idle board no longer polls, so a roster cached from an earlier pass could
-     * be hours old — either refusing a session that has been idle all along, or
-     * prompting into one that started running since. A card that did not opt in
-     * reads no roster at all, and a read that fails mints a fresh conversation
-     * exactly as an unknown roster always did.
+     * is present, idle, and not archived, and that evidence must be read for THIS
+     * launch: an idle board no longer polls, so a roster cached from an earlier
+     * pass could be hours old — either refusing a session that has been idle all
+     * along, or prompting into one that started running since. A card that did not
+     * opt in reads no roster at all, and a read that fails mints a fresh
+     * conversation exactly as an unknown roster always did.
      * @param task - the task about to run.
-     * @param force - continue the settled session regardless of the card's own
-     *   opt-in (a rework), which the reuse rule accepts without waiving any of its
-     *   evidence conditions.
      * @returns the session id to continue in, or undefined for a fresh session.
      */
     private reuseSessionFor;
+    /**
+     * One reuse decision for this launch: the session to continue in, or nothing
+     * plus the reason nothing was chosen, so each caller can report it.
+     *
+     * Reuse never targets a session in the Workspace registry's archive set
+     * (issue #2068). The Host's archived-session gate rejects the first step of a
+     * turn in an archived session before any model request is issued, so the
+     * run would settle as the opaque failure `agent turn ended without
+     * completing: blocked` — the fate of every scheduled run of a card whose
+     * conversation the user archived while cleaning the sidebar. Starting a fresh
+     * conversation is the only safe answer: archiving is a live user decision,
+     * and the board must not unarchive a conversation behind the user's back to
+     * keep reusing it.
+     * @param task - the task about to run.
+     * @param force - reuse without the card's own opt-in (a rework).
+     * @returns the reuse decision for this launch.
+     */
+    private reuseDecision;
+    /**
+     * The archived conversation the reuse rule refused, when it refused one.
+     *
+     * Reuse skipping an archived conversation is otherwise invisible: the board
+     * simply opens a new one, and only the caller knows which outcome it produced.
+     * @param task - the task about to run.
+     * @param archived - the archive set read for this launch, when reported.
+     * @returns the newest settled session id when it is archived, else undefined.
+     */
+    private archivedReuseTarget;
+    /**
+     * The Workspace registry's archive set, or undefined when this deployment's
+     * registry face cannot report one. An unreportable set is unknown evidence,
+     * never proof that nothing is archived: the rule then keeps its pre-archive
+     * behavior instead of inventing a refusal, because a registry face without
+     * the getter serves no archive action for the board to defend against.
+     *
+     * Read per launch rather than cached: archiving is a live user action, and an
+     * idle board no longer polls, so a set kept from an earlier pass could already
+     * claim a session that the user archived a moment ago.
+     * @returns the archived session ids, or undefined when unreportable.
+     */
+    private archivedSessionIds;
     /**
      * The session a rework continues, or the refusal that says why it cannot.
      *

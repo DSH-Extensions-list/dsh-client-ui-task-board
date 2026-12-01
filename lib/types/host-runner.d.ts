@@ -8,10 +8,21 @@ import type { ExecutionSummary, TaskRecord } from './core/tasks.ts';
 import { type ExecutionFilePart, type ModelInfoResolver, type TaskBoardAttachmentStore } from './host/attachments.ts';
 /**
  * Host services needed to validate a task's workspace before creating a
- * session, and to resolve the workspace an unpinned card runs in.
+ * session, resolve the workspace an unpinned card runs in, and tell a reusable
+ * conversation apart from an archived one.
  */
 export interface TaskBoardWorkspaceRegistry {
     list(): readonly Workspace[];
+    /**
+     * The registry-global archive set, in archive order (issue #2068). A Session
+     * in it cannot run a turn, so the reuse rule refuses it and the launch starts
+     * a fresh conversation instead of settling as `blocked`.
+     *
+     * Optional: a deployment whose registry face does not report an archive set
+     * offers no archive action to defend against, and reuse keeps its
+     * pre-archive-set behavior.
+     */
+    archivedSessionIds?: readonly string[];
 }
 /**
  * The peer every gateway request names: derived from the public
@@ -114,6 +125,14 @@ export interface PromptDescendant {
 }
 /** Execution-shape context appended to the launched task's prompt. */
 export interface PromptContext {
+    /**
+     * The launch gate's section: what a provider that kept this run local needs
+     * the session to know before it reads the card. Injected on the same path as
+     * the tag prefixes and ahead of them, so it opens the prompt. Absent on every
+     * run nobody intercepted, which is what keeps the prompt byte-for-byte what
+     * it was before the seam existed.
+     */
+    launchPreamble?: string;
     /**
      * The card's outstanding descendants. Present exactly when this run is an
      * autonomous dispatch: the Host opens no session for them, so this session

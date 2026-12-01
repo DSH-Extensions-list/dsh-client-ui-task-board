@@ -12,7 +12,7 @@ import type { Context as ClientContext } from '@deepseek-ai/cordis';
 import type { ConfigForm, ConfigForms } from '@deepseek-ai/dsh-client-ui-settings/client';
 import { type TaskBoardSettings } from './TaskBoardSettingsCard.tsx';
 import { type TaskBoardKey } from './locales.ts';
-import { type TaskBoardCardDecorationProps, type TaskBoardDetailSectionProps, type TaskBoardSettingsSectionProps } from '../core/extension.ts';
+import { type TaskBoardCardDecorationProps, type TaskBoardComposeSectionProps, type TaskBoardDetailSectionProps, type TaskBoardSettingsSectionProps } from '../core/extension.ts';
 /** Domain-owned description of one settings namespace a family card binds. */
 export interface SettingsFormSpec<T> {
     /** Settings namespace the card edits. */
@@ -68,6 +68,12 @@ declare module '@deepseek-ai/dsh-client-ui-slots' {
             kind: 'list';
             scope: 'root';
             owner: TaskBoardCardDecorationProps;
+        };
+        /** Provider new-card section; the board declares and renders it in the create dialog. */
+        'task-board.compose.section': {
+            kind: 'list';
+            scope: 'root';
+            owner: TaskBoardComposeSectionProps;
         };
     }
 }

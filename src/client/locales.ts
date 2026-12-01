@@ -159,6 +159,7 @@ export const zh = {
   'detail.close': '关闭',
   'edit.title': '编辑任务',
   'edit.save': '保存',
+  'edit.attachmentsLocked': '附件已随首次执行固定：执行记录不快照附件，修改请用「复制为新任务」。',
   'new.duplicateTitle': '新建任务（副本）',
   'new.archiveOriginal': '创建后归档原任务',
   'detail.prompt': '执行 Prompt',
@@ -289,8 +290,8 @@ export const zh = {
   'exec.reasoning.hint.noEfforts': '该模型没有可选的思考档位，始终沿用模型/宿主的默认值。',
   'exec.reasoning.hint.inherit': '留空即沿用该模型/宿主的默认档位。',
   'exec.reuseSession': '在同一对话继续',
-  'exec.reuseSessionHint': '开启后，本任务的后续执行在上一次会话里继续（该会话空闲且仍存在时），不再每次新建对话；每次复用时都会重新应用上面钉住的权限与模型。',
-  'exec.reuseSessionHint.short': '后续执行复用上一次的空闲会话',
+  'exec.reuseSessionHint': '开启后，本任务的后续执行在上一次会话里继续（该会话空闲、仍存在且未被归档时），不再每次新建对话；该会话被归档时本次改开新对话。每次复用时都会重新应用上面钉住的权限与模型。',
+  'exec.reuseSessionHint.short': '后续执行复用上一次的空闲会话（归档则新开）',
   'detail.executionSettings': '执行设置',
   'detail.settings.run': '运行方式',
   'detail.settings.summary.none': '未开启',
@@ -558,6 +559,7 @@ export const en: Record<keyof typeof zh, string> = {
   'detail.close': 'Close',
   'edit.title': 'Edit Task',
   'edit.save': 'Save',
+  'edit.attachmentsLocked': 'Attachments froze with the first run: execution records do not snapshot attachments; use Duplicate as new copy to change them.',
   'new.duplicateTitle': 'New Task (Copy)',
   'new.archiveOriginal': 'Archive original task upon creation',
   'detail.prompt': 'Run Prompt',
@@ -688,8 +690,8 @@ export const en: Record<keyof typeof zh, string> = {
   'exec.reasoning.hint.noEfforts': 'This model offers no selectable reasoning effort, so the model or Host default always applies.',
   'exec.reasoning.hint.inherit': 'Leave it empty to follow the model or Host default.',
   'exec.reuseSession': 'Continue in the same conversation',
-  'exec.reuseSessionHint': 'When on, later runs continue in the previous session (when that session is idle and still exists) instead of starting a new conversation each time; the pinned permission and model above are re-applied on every reuse.',
-  'exec.reuseSessionHint.short': 'Later runs reuse the previous idle session',
+  'exec.reuseSessionHint': 'When on, later runs continue in the previous session (when that session is idle, still exists and is not archived) instead of starting a new conversation each time; an archived session makes that run start a fresh conversation. The pinned permission and model above are re-applied on every reuse.',
+  'exec.reuseSessionHint.short': 'Later runs reuse the previous idle session (a fresh one if archived)',
   'detail.executionSettings': 'Execution Settings',
   'detail.settings.run': 'Run Mode',
   'detail.settings.summary.none': 'Not enabled',
@@ -813,8 +815,9 @@ export type SettingsCardKey = TaskBoardKey
 
 /** Active dictionary, picked by the document language at call time. */
 export function dictionary(): Record<TaskBoardKey, string> {
-  const lang = typeof document !== 'undefined' ? document.documentElement.lang : 'zh'
-  return lang.toLowerCase().startsWith('en') ? en : zh
+  // Chinese keeps the Chinese table; every other UI language falls back to English.
+  const lang = (typeof document !== 'undefined' && document.documentElement.lang !== '' ? document.documentElement.lang : 'zh').toLowerCase()
+  return lang.startsWith('zh') ? zh : en
 }
 
 /**

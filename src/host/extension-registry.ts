@@ -26,6 +26,10 @@ import {
   type TaskBoardExtensionHost,
   type TaskBoardExtensionPayload,
   type TaskBoardIntegrationFace,
+  type TaskBoardLaunchContext,
+  type TaskBoardLaunchDecision,
+  type TaskBoardLaunchFace,
+  type TaskBoardLaunchHandler,
   type TaskBoardLinkedTask,
   type TaskBoardSessionsFace,
   type TaskBoardStatusChangedEvent,
@@ -82,6 +86,8 @@ export interface TaskBoardExtensionRegistryOptions {
   rework?: TaskBoardReworkApplier
   /** Resolve the deployment's tool registry; absent loses the tool surface only. */
   toolRegistry?: () => TaskBoardExtensionToolRegistry | undefined
+  /** Notified whenever a provider publishes, changes, or withdraws its summary. */
+  onPublished?: () => void
   now?: () => number
   uuid?: () => string
   logger?: TaskBoardExtensionLogger
@@ -99,6 +105,8 @@ interface RegistryEntry {
   readonly subscriptions: Record<keyof TaskBoardEventFace, Set<RegistryEventCallback>>
   /** Tool definitions the provider registered, with their live disposers. */
   tools: Array<{ definition: ToolDefinition; dispose?: () => void }>
+  /** Launch handlers this provider holds, in registration order. */
+  readonly launchHandlers: Set<TaskBoardLaunchHandler>
   published?: TaskBoardExtensionPayload
 }
 
@@ -177,6 +185,51 @@ function extensionText(value: string, what: string): string {
 }
 
 /**
+ * Read one handler answer as a launch decision.
+ *
+ * A handler is provider code reached synchronously from the launch path, so its
+ * return value is judged here instead of trusted: anything the board cannot act
+ * on is reported and treated as "not mine", exactly like a throw. A local
+ * decision with a blank preamble is normalized to no preamble, so a provider
+ * that answers local to take no visible part changes nothing at all.
+ * @param answer - what the handler returned.
+ * @param warn - sink for a refusal the provider can read.
+ * @returns the decision to act on, or undefined.
+ */
+function launchDecision(
+  answer: unknown,
+  warn: (message: string) => void,
+): TaskBoardLaunchDecision | undefined {
+  if (answer === undefined) return undefined
+  if (typeof answer !== 'object' || answer === null) {
+    warn('returned a non-object decision')
+    return undefined
+  }
+  const kind = (answer as { kind?: unknown }).kind
+  if (kind === 'external') return { kind: 'external' }
+  if (kind === 'refuse') {
+    const { code, reason } = answer as { code?: unknown; reason?: unknown }
+    if (typeof code !== 'string' || !/^[a-z][a-z0-9-]*$/.test(code) || typeof reason !== 'string' || reason.trim() === '') {
+      warn('returned a malformed refusal')
+      return undefined
+    }
+    return { kind: 'refuse', code, reason: reason.trim() }
+  }
+  if (kind !== 'local') {
+    warn('returned an unknown decision kind')
+    return undefined
+  }
+  const preamble = (answer as { promptPreamble?: unknown }).promptPreamble
+  if (preamble === undefined) return { kind: 'local' }
+  if (typeof preamble !== 'string') {
+    warn('returned a non-string promptPreamble')
+    return undefined
+  }
+  const trimmed = preamble.trim()
+  return trimmed === '' ? { kind: 'local' } : { kind: 'local', promptPreamble: trimmed }
+}
+
+/**
  * The session a follow-up message goes to, or the refusal that says why there
  * is none. The open execution owns the answer while one is running: delivering
  * into the previous conversation instead would answer a question the current
@@ -208,6 +261,8 @@ export class TaskBoardExtensionRegistry {
   private readonly uuid: () => string
   private readonly logger: TaskBoardExtensionLogger
   private toolResolver: (() => TaskBoardExtensionToolRegistry | undefined) | undefined
+  private readonly onPublished: (() => void) | undefined
+  private publishedVersionCounter = 0
   /** Board master switch (enabled config); providers start only while it is on. */
   private boardEnabled = true
   private disposed = false
@@ -221,6 +276,12 @@ export class TaskBoardExtensionRegistry {
     this.uuid = options.uuid ?? (() => crypto.randomUUID())
     this.logger = options.logger ?? DEFAULT_LOGGER
     this.toolResolver = options.toolRegistry
+    this.onPublished = options.onPublished
+  }
+
+  /** Monotonic revision of the published extension summaries map. */
+  get publishedRevision(): number {
+    return this.publishedVersionCounter
   }
 
   /**
@@ -272,7 +333,7 @@ export class TaskBoardExtensionRegistry {
       this.logger.error('[dsh-task-board] ' + message)
       throw new TaskBoardExtensionError('api-version-mismatch', message)
     }
-    const entry: RegistryEntry = { extension, active: false, subscriptions: emptySubscriptions(), tools: [] }
+    const entry: RegistryEntry = { extension, active: false, subscriptions: emptySubscriptions(), tools: [], launchHandlers: new Set() }
     this.entries.set(extension.id, entry)
     this.reconcile(entry)
     return () => { this.unregister(extension.id) }
@@ -303,6 +364,70 @@ export class TaskBoardExtensionRegistry {
       throw new TaskBoardExtensionError('unsupported-action', `extension "${request.extensionId}" handles no actions`)
     }
     return await handler.call(entry.extension, request)
+  }
+
+  /**
+   * The board's single launch gate: ask every running provider whether this run
+   * is theirs.
+   *
+   * Consulted by the ledger at the one point every trigger passes — before a
+   * session exists and before an execution record is written — so the order
+   * here is the only ordering a provider can observe: registration order, first
+   * decision wins. A handler that throws is isolated and treated as "not mine",
+   * exactly as if it had answered undefined, because a provider's bug must cost
+   * its own interception and never the launch. Without a registered handler
+   * this answers nothing at all and the launch path is untouched.
+   * @param task - the card about to run.
+   * @param context - which entry asked for this run.
+   * @returns the first decision a running provider made, or undefined.
+   */
+  interceptLaunch(task: TaskRecord, context: TaskBoardLaunchContext): TaskBoardLaunchDecision | undefined {
+    if (this.disposed) return undefined
+    for (const entry of this.entries.values()) {
+      if (!entry.active) continue
+      for (const handler of [...entry.launchHandlers]) {
+        let answer: unknown
+        try {
+          answer = handler(task, context)
+        } catch (error) {
+          this.logger.error(`[dsh-task-board] extension "${entry.extension.id}" launch handler failed; the launch proceeds unhandled`, error)
+          continue
+        }
+        const decision = launchDecision(answer, (message) => {
+          this.logger.warn(`[dsh-task-board] extension "${entry.extension.id}" launch handler ${message}; the launch proceeds unhandled`)
+        })
+        if (decision !== undefined) return decision
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * What the running providers say about one card, keyed by extension id.
+   * Isolated per provider: a throw drops that provider's entry only.
+   */
+  describeTask(task: TaskRecord): Record<string, Record<string, unknown>> | undefined {
+    return this.describe(entry => entry.extension.describeTask?.(task))
+  }
+
+  /** The run handle a running provider holds for one card, keyed by extension id. */
+  describeRun(taskId: string): Record<string, Record<string, unknown>> | undefined {
+    return this.describe(entry => entry.extension.describeRun?.(taskId))
+  }
+
+  private describe(read: (entry: { extension: TaskBoardExtension }) => Record<string, unknown> | undefined): Record<string, Record<string, unknown>> | undefined {
+    if (this.disposed) return undefined
+    const result: Record<string, Record<string, unknown>> = {}
+    for (const entry of this.entries.values()) {
+      if (!entry.active) continue
+      try {
+        const view = read(entry)
+        if (typeof view === 'object' && view !== null && !Array.isArray(view)) result[entry.extension.id] = view
+      } catch (error) {
+        this.logger.error(`[dsh-task-board] extension "${entry.extension.id}" description failed`, error)
+      }
+    }
+    return Object.keys(result).length === 0 ? undefined : result
   }
 
   /** Published summaries of currently running providers, keyed by extension id. */
@@ -376,6 +501,7 @@ export class TaskBoardExtensionRegistry {
   }
 
   private stopEntry(entry: RegistryEntry): void {
+    const hadPublished = entry.published !== undefined
     if (entry.active) {
       entry.active = false
       for (const kind of Object.keys(entry.subscriptions) as Array<keyof TaskBoardEventFace>) {
@@ -387,10 +513,17 @@ export class TaskBoardExtensionRegistry {
         this.logger.error(`[dsh-task-board] extension "${entry.extension.id}" stop() failed`, error)
       }
     }
+    entry.published = undefined
     this.disposeTools(entry)
     // A stopped provider re-registers its tools from start(); keeping the old
-    // definitions would double-register them on the next enable.
+    // definitions would double-register them on the next enable. Launch
+    // handlers go with them: a switched-off provider is never consulted.
     entry.tools.length = 0
+    entry.launchHandlers.clear()
+    if (hadPublished) {
+      this.publishedVersionCounter += 1
+      if (!this.disposed) this.onPublished?.()
+    }
   }
 
   /** (Re)register every buffered tool against the current tool registry. */
@@ -463,9 +596,16 @@ export class TaskBoardExtensionRegistry {
       onExecutionSettled: (callback) => subscribe('onExecutionSettled', callback as RegistryEventCallback),
       onTaskDeleted: (callback) => subscribe('onTaskDeleted', callback as RegistryEventCallback),
     }
+    const launch: TaskBoardLaunchFace = {
+      intercept: (handler) => {
+        assertActive('intercept a launch')
+        return this.addLaunchHandler(entry, handler)
+      },
+    }
     return {
       tasks,
       sessions,
+      launch,
       integration,
       events,
       publish: (summary) => { this.publish(entry, summary) },
@@ -634,6 +774,21 @@ export class TaskBoardExtensionRegistry {
       throw new TaskBoardExtensionError('invalid-payload', 'published summary must be a pure JSON object within the size limit')
     }
     entry.published = summary
+    this.publishedVersionCounter += 1
+    this.onPublished?.()
+  }
+
+  /**
+   * Hold one launch handler for a running provider. The handler is dropped when
+   * the provider stops or is unregistered, so the disposer only has to cover the
+   * provider's own early withdrawal.
+   */
+  private addLaunchHandler(entry: RegistryEntry, handler: TaskBoardLaunchHandler): () => void {
+    if (typeof handler !== 'function') {
+      throw new TaskBoardExtensionError('invalid-handler', 'a launch handler must be a function')
+    }
+    entry.launchHandlers.add(handler)
+    return () => { entry.launchHandlers.delete(handler) }
   }
 
   private registerTool(entry: RegistryEntry, definition: ToolDefinition): () => void {

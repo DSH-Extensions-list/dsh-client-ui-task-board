@@ -157,6 +157,7 @@ export declare const zh: {
     'detail.close': string;
     'edit.title': string;
     'edit.save': string;
+    'edit.attachmentsLocked': string;
     'new.duplicateTitle': string;
     'new.archiveOriginal': string;
     'detail.prompt': string;
