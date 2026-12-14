@@ -140,12 +140,12 @@ declare module '@deepseek-ai/cordis' {
 
 /**
  * Required services (fiber inject waiting — the runtime must be up first).
- * The generated remote namespaces are not all hard injects: `remote.session`
+ * The generated remote namespaces are not all hard injects: `remote.models`
  * is one, while `remote.agentPresets` is reached through a scoped inject at
  * use time (see mountUi), because the namespace mounts with the official
  * api-remotes assembly applied beside this entry rather than before it.
  */
-export const inject = ['slots', 'sessions', 'workspaces', 'connection', 'configForms', 'locale', 'remote', 'remote.session', 'uiWorkspace', 'layout']
+export const inject = ['slots', 'sessions', 'workspaces', 'connection', 'configForms', 'locale', 'remote', 'remote.models', 'uiWorkspace', 'layout']
 
 /**
  * Mount the task board.
@@ -356,14 +356,14 @@ export function apply(ctx: ClientContext): void {
     const pushModelOptions = async (): Promise<void> => {
       try {
         let models: ExecutionModelOption[] = []
-        let sessionRemote: ClientRemote['session'] | undefined
+        let modelsRemote: ClientRemote['models'] | undefined
         try {
-          sessionRemote = (remote as Partial<ClientRemote>).session
+          modelsRemote = (remote as Partial<ClientRemote>).models
         } catch {
-          sessionRemote = undefined
+          modelsRemote = undefined
         }
-        if (typeof sessionRemote?.modelCatalog === 'function') {
-          const res = await sessionRemote.modelCatalog()
+        if (typeof modelsRemote?.catalog === 'function') {
+          const res = await modelsRemote.catalog()
           if (res.ok) models = modelOptionsFromCatalog(res.value)
         }
         if (models.length === 0) {

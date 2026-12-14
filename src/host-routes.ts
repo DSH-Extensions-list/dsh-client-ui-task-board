@@ -542,10 +542,9 @@ export function makeTaskBoardRoutes(
       }
     },
   }
-  // Task board routes enforce their own Host/Origin, DSH connection, and
-  // paired-device trust fence and must stay reachable when webServer defaults routes to auth: 'required'.
+  // Require Harness authentication before applying the board's origin and device checks.
   type AuthAwareWebRoute = WebRoute & { readonly auth?: 'anonymous' | 'required' | 'deny' }
   return [state, action, events, parse, modelCatalog, attachmentUpload, attachmentImage].map(
-    (route): AuthAwareWebRoute => ({ ...route, auth: 'anonymous' }),
+    (route): AuthAwareWebRoute => ({ ...route, auth: 'required' }),
   )
 }
